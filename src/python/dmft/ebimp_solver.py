@@ -1,0 +1,343 @@
+"""
+==========================================================================
+CoQuí: Correlated Quantum ínterface
+
+Copyright (c) 2022-2026 Simons Foundation & The CoQuí developer team
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==========================================================================
+"""
+
+"""
+ebimp impurity solver for the EDMFT driver (``[gw_edmft.edmft.impurity] solver = "ebimp"``).
+
+ebimp (electron-boson coupled-cluster impurity solver, https://github.com/mmorale3/CC_EDMFT) fits Delta(iw) by
+discrete bath levels and the retarded density-density interaction D0(inu) = U(inu) - V by bosonic modes coupled to
+the color densities, and solves the resulting electron-boson Hamiltonian with coupled cluster (ground state, Lambda,
+EOM Green function and density response). It is a T = 0 solver: the particle-number sector N minimizes
+E(N) (h0 contains -mu); beta only defines the input meshes. Its adapter ``ebimp.edmft.adapter.solve_dynamic_imp``
+takes the containers of ``coqui.dmft.ctseg.solve_dynamic_imp`` and returns the same result keys in the coqui sign
+conventions, including ``Chi_iw``, ``Pi_iw`` and ``W_iw`` from the CC density response, so (unlike C3L) it can feed
+the bosonic Weiss field.
+
+ebimp is imported on first use (put the CC_EDMFT clone on PYTHONPATH; dependencies numpy, scipy, opt_einsum, adapol,
+and numba + torch for the default contraction backend).
+
+Options: the ``[gw_edmft.edmft.impurity.ebimp]`` table. Its keys are forwarded unchanged to the adapter (see the
+docstring of ``ebimp.edmft.adapter``; energies in the driver's units, Hartree), e.g.
+``n_bath``, ``n_poles``, ``bath_tol``, ``boson_tol``, ``ansatz`` (default "ccsd_s3u22"), ``lang_firsov``,
+``symmetry``, ``nelec``, ``compute_chi``, ``impurity_perms``. Unknown keys are refused (the adapter would ignore a
+misspelled key silently). CoQui-side keys, not forwarded:
+
+  - ``backend`` ("torch" | "fused" | "numpy"): ebimp contraction backend for this solve (default: the environment
+    variable ``EBIMP_BACKEND``, else ebimp's default "torch"; "numpy" is the reference).
+  - ``workdir`` (str): if set, a JSON file ``ebimp_<n>.diagnostics.json`` per solve is written there.
+
+Other keys of the impurity block (CT-SEG options, ``degenerate_blk``, ...) are ignored with a log line.
+
+MPI: rank 0 solves, the other ranks wait (without spinning) and receive the result by broadcast.
+
+Impurity chemical-potential search (``chemical_potential`` table): ``compute_mu_impurity_t0`` brackets and bisects
+like ``coqui.dmft.compute_mu_impurity`` with occupations from ``ebimp.edmft.adapter.solve_density_dynamic_u``, but
+it also stops when the bracket is narrower than ``mu_tol`` (Hartree, default 1e-4): at T = 0 the impurity density
+jumps where the ground-state sector N changes, so a target inside the jump cannot be reached. Keys: ``tolerance``
+(default 0.1 electrons, as for CT-SEG), ``mu_tol``, ``step`` (initial bracket step, default 0.2 Ha),
+``max_evals`` (default 40).
+"""
+
+import json
+import os
+import time
+
+import numpy as np
+import triqs.utility.mpi as mpi
+from triqs.gfs import Gf
+
+# Keys of ebimp.edmft.adapter.solve_dynamic_imp (master 9ed216a): adapter DEFAULTS, the keys its _solve reads, and
+# the solver keyword arguments it forwards to ebimp.edmft.impurity.solve.
+ADAPTER_KEYS = frozenset((
+    "n_bath", "n_poles", "solver", "ansatz", "w_cut", "fit", "symmetry",
+    "channels", "tau_inputs", "tol_domain", "n_tau", "mode_tol", "boson_tol", "Jperp_iw", "nelec", "bath_tol",
+    "impurity_perms", "compute_chi",
+    "mf_mode", "nb_max", "tol", "maxiter", "lang_firsov", "lf_alpha2_min", "scan_ansatz", "scan_margin",
+    "cc_first_maxiter", "chi_tol", "on_green",
+))
+COQUI_KEYS = frozenset(("backend", "workdir"))
+_BACKENDS = ("torch", "fused", "numpy")
+_SOLVE_COUNT = [0]
+
+
+def _log(msg):
+    try:
+        from coqui import app_log
+        app_log(1, msg)
+    except Exception:            # pragma: no cover - coqui logger unavailable
+        print(msg, flush=True)
+
+
+def _adapter():
+    try:
+        from ebimp.edmft import adapter
+    except ImportError as exc:
+        raise ImportError("solver = \"ebimp\" needs the ebimp package (github mmorale3/CC_EDMFT) on PYTHONPATH, with "
+                          f"its dependencies (opt_einsum, adapol; numba and torch for the default backend): {exc}")
+    return adapter
+
+
+def split_params(solver_params):
+    """(adapter options, coqui-side options) from the impurity block. Pops ``ebimp`` and logs the other keys."""
+    table = solver_params.pop("ebimp", None) or {}
+    if not isinstance(table, dict):
+        raise ValueError("[gw_edmft.edmft.impurity.ebimp] must be a table of ebimp options.")
+    unknown = sorted(set(table) - ADAPTER_KEYS - COQUI_KEYS)
+    if unknown:
+        raise ValueError(f"[gw_edmft.edmft.impurity.ebimp]: unknown keys {unknown} (adapter keys: "
+                         f"{sorted(ADAPTER_KEYS)}; coqui-side: {sorted(COQUI_KEYS)}).")
+    if solver_params:
+        _log(f"ebimp: ignoring impurity keys that are not ebimp options: {sorted(solver_params)}")
+    adapter_params = {k: v for k, v in table.items() if k in ADAPTER_KEYS}
+    coqui_params = {k: v for k, v in table.items() if k in COQUI_KEYS}
+    backend = coqui_params.get("backend")
+    if backend is not None and backend not in _BACKENDS:
+        raise ValueError(f"ebimp.backend must be one of {_BACKENDS} (got {backend!r}).")
+    return adapter_params, coqui_params
+
+
+def _wait_for_root():
+    """Non-root ranks wait for the root's solve without spinning on a core (the CC run uses the node's threads)."""
+    if mpi.size == 1:
+        return
+    try:
+        req = mpi.world.Ibarrier()
+        while not req.Test():
+            time.sleep(0.2)
+    except AttributeError:
+        mpi.barrier()
+
+
+def _on_root(fn):
+    """fn() on rank 0, result (or the exception text) broadcast to all ranks."""
+    payload = None
+    if mpi.is_master_node():
+        try:
+            payload = fn()
+        except Exception as exc:     # broadcast the failure so that no rank waits forever
+            payload = {"error": f"{type(exc).__name__}: {exc}"}
+    _wait_for_root()
+    payload = mpi.bcast(payload)
+    if "error" in payload:
+        raise RuntimeError(f"ebimp impurity solver: {payload['error']}")
+    return payload
+
+
+def _set_backend(backend):
+    if backend is None:
+        return None
+    from ebimp.cc import terms
+    previous, terms.BACKEND = terms.BACKEND, backend
+    return previous
+
+
+def _restore_backend(previous):
+    if previous is not None:
+        from ebimp.cc import terms
+        terms.BACKEND = previous
+
+
+def _jsonable(x):
+    if isinstance(x, dict):
+        return {str(k): _jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, np.ndarray):
+        return _jsonable(x.tolist())
+    if isinstance(x, (bool, np.bool_)):
+        return bool(x)
+    if isinstance(x, (int, np.integer)):
+        return int(x)
+    if isinstance(x, (float, np.floating)):
+        return float(x)
+    if isinstance(x, (complex, np.complexfloating)):
+        return [float(np.real(x)), float(np.imag(x))]
+    if x is None or isinstance(x, str):
+        return x
+    return repr(x)
+
+
+def _diagnostics(info, seconds):
+    """JSON-safe summary of the adapter's ``ebimp`` entry (the Model object is reduced to its sizes and spectrum)."""
+    info = dict(info)
+    model = info.pop("model", None)
+    out = {"seconds": seconds}
+    if model is not None:
+        bath = list(model.somap.bath)
+        out["model"] = {"n_spin_orbitals": int(len(model.somap)), "n_bath_spin_orbitals": len(bath),
+                        "n_modes": int(len(model.omega)), "omega": model.omega,
+                        "bath_levels": np.real(np.diag(model.h)[bath])}
+    out.update(info)
+    return _jsonable(out)
+
+
+def _arrays(res, gf_struct):
+    """Numpy payload of the adapter result (broadcast-friendly)."""
+    names = [name for name, _ in gf_struct]
+    out = {"G": {b: np.array(res["G_iw"][b].data) for b in names},
+           "Sigma": {b: np.array(res["Sigma_iw"][b].data) for b in names},
+           "Sigma_infty": [np.array(s) for s in res["Sigma_infty"]],
+           "occ": {b: np.array(v, dtype=float) for b, v in res["orbital_occupations"].items()},
+           "average_order": float(np.real(res.get("average_order", 0.0))),
+           "average_sign": float(np.real(res.get("average_sign", 1.0)))}
+    for key in ("Chi_iw", "Pi_iw", "W_iw"):
+        if key in res:
+            out[key] = np.array(res[key].data)
+    return out
+
+
+def solve_ebimp_imp(delta_iw, h0, u_weiss_iw, h_int, **solver_params):
+    """
+    Solve one impurity problem with ebimp (CC, T = 0).
+
+    Same containers as ``coqui.dmft.ctseg.solve_dynamic_imp``; the options are the ``ebimp`` table of
+    ``solver_params`` (module docstring). Returns the keys the driver requires, on the input meshes: ``G_iw``,
+    ``Sigma_iw`` (Sigma_infty subtracted), ``Sigma_infty`` (list of block matrices), ``Chi_iw`` / ``Pi_iw`` /
+    ``W_iw`` ((norb, norb) on the bosonic mesh; zeros if ``compute_chi = false``), ``orbital_occupations``,
+    ``average_order = 0``, ``average_sign = 1``, plus ``ebimp_diagnostics`` (JSON string).
+    """
+    params, cparams = split_params(solver_params)
+    gf_struct = [(bl, gf.target_shape[0]) for (bl, gf) in delta_iw]
+    count = _SOLVE_COUNT[0]
+    _SOLVE_COUNT[0] += 1
+
+    def run():
+        adapter = _adapter()
+        previous = _set_backend(cparams.get("backend"))
+        t0 = time.time()
+        try:
+            res = adapter.solve_dynamic_imp(delta_iw, h0, u_weiss_iw, h_int, **params)
+        finally:
+            _restore_backend(previous)
+        seconds = time.time() - t0
+        payload = _arrays(res, gf_struct)
+        payload["diagnostics"] = json.dumps(_diagnostics(res.get("ebimp", {}), seconds))
+        if cparams.get("workdir"):
+            os.makedirs(cparams["workdir"], exist_ok=True)
+            with open(os.path.join(cparams["workdir"], f"ebimp_{count:03d}.diagnostics.json"), "w") as f:
+                f.write(payload["diagnostics"])
+        return payload
+
+    payload = _on_root(run)
+    diag = json.loads(payload["diagnostics"])
+    _log(f"ebimp: N = {diag.get('nelec')}, E = {diag.get('energy')}, bath fit error {diag.get('fermion_fit_error')}, "
+         f"boson fit error {diag.get('boson_fit_error')}, modes {diag.get('model', {}).get('n_modes')}, "
+         f"bath spin-orbitals {diag.get('model', {}).get('n_bath_spin_orbitals')}, {diag.get('seconds', 0.0):.1f} s")
+    return _pack(payload, delta_iw, u_weiss_iw, gf_struct)
+
+
+def _pack(payload, delta_iw, u_weiss_iw, gf_struct):
+    G_iw, Sigma_iw = delta_iw.copy(), delta_iw.copy()
+    for name, _ in gf_struct:
+        G_iw[name].data[:] = payload["G"][name]
+        Sigma_iw[name].data[:] = payload["Sigma"][name]
+    out = {"G_iw": G_iw, "Sigma_iw": Sigma_iw, "Sigma_infty": payload["Sigma_infty"],
+           "orbital_occupations": payload["occ"], "average_order": payload["average_order"],
+           "average_sign": payload["average_sign"], "ebimp_diagnostics": payload["diagnostics"]}
+    if u_weiss_iw is not None:
+        bmesh = next(iter(u_weiss_iw))[1].mesh
+        norb = sum(size for name, size in gf_struct if name.lower().startswith("up"))
+        missing = [k for k in ("Chi_iw", "Pi_iw", "W_iw") if k not in payload]
+        if missing:
+            _log(f"ebimp: no density response (compute_chi = false): {missing} set to zero")
+        for key in ("Chi_iw", "Pi_iw", "W_iw"):
+            g = Gf(mesh=bmesh, target_shape=[norb, norb])
+            g.data[:] = payload[key] if key in payload else 0.0
+            out[key] = g
+    return out
+
+
+def solve_ebimp_density(delta_iw, h0, u_weiss_iw, h_int, **solver_params):
+    """Orbital occupations only (``ebimp.edmft.adapter.solve_density_dynamic_u``: no chi), rank 0 + broadcast."""
+    params, cparams = split_params(solver_params)
+
+    def run():
+        adapter = _adapter()
+        previous = _set_backend(cparams.get("backend"))
+        try:
+            res = adapter.solve_density_dynamic_u(delta_iw, h0, u_weiss_iw, h_int, **params)
+        finally:
+            _restore_backend(previous)
+        return {"occ": {b: np.array(v, dtype=float) for b, v in res["orbital_occupations"].items()}}
+
+    return {"orbital_occupations": _on_root(run)["occ"]}
+
+
+def compute_nelec_from_ebimp(gf_struct, h0_sab, delta_iw, u_weiss_iw, h_int, mu, **solver_params):
+    """Impurity density at h0 - mu (the ebimp analogue of ``coqui.dmft.compute_nelec_from_solver``)."""
+    from .triqs_utils import h0_operator
+    h0_shifted = np.array([h - np.eye(h.shape[0]) * mu for h in h0_sab])
+    h0_op = h0_operator(h0_shifted, gf_struct, force_real=True)
+    occ = solve_ebimp_density(delta_iw, h0_op, u_weiss_iw, h_int, **solver_params)["orbital_occupations"]
+    return float(sum(np.sum(v) for v in occ.values()))
+
+
+def compute_mu_impurity_t0(nelec_target, compute_nelec_fcn, tolerance=0.1, mu0=0.0, step=0.2, mu_tol=1e-4,
+                           max_evals=40):
+    """
+    mu_imp with |n(mu_imp) - target| < tolerance: bracket from mu0 in steps of ``step``, then bisect. Unlike
+    ``coqui.dmft.compute_mu_impurity`` it also stops when the bracket is narrower than ``mu_tol`` (n(mu) of a T = 0
+    solver jumps where the ground-state sector changes) and returns the bracket end closest to the target, and it
+    stops after ``max_evals`` density evaluations. Returns (mu_imp, n(mu_imp)).
+    """
+    evals = [0]
+
+    def n_of(mu):
+        evals[0] += 1
+        if evals[0] > max_evals:
+            raise RuntimeError(f"ebimp impurity mu search: more than {max_evals} density evaluations")
+        n = compute_nelec_fcn(mu=mu)
+        _log(f"  ebimp mu search: mu_imp = {mu:.6f} Ha, n = {n:.6f} (target {nelec_target:.6f})")
+        return n
+
+    n0 = n_of(mu0)
+    if abs(n0 - nelec_target) < tolerance:
+        return mu0, n0
+    if n0 > nelec_target:
+        mu2, n2 = mu0, n0
+        mu1 = mu0 - step
+        n1 = n_of(mu1)
+        while n1 > nelec_target:
+            mu1 -= step
+            n1 = n_of(mu1)
+    else:
+        mu1, n1 = mu0, n0
+        mu2 = mu0 + step
+        n2 = n_of(mu2)
+        while n2 < nelec_target:
+            mu2 += step
+            n2 = n_of(mu2)
+    for mu, n in ((mu1, n1), (mu2, n2)):
+        if abs(n - nelec_target) < tolerance:
+            return mu, n
+    while mu2 - mu1 >= mu_tol:
+        mid = 0.5 * (mu1 + mu2)
+        n = n_of(mid)
+        if abs(n - nelec_target) < tolerance:
+            return mid, n
+        if n >= nelec_target:
+            mu2, n2 = mid, n
+        else:
+            mu1, n1 = mid, n
+    mu, n = (mu1, n1) if abs(n1 - nelec_target) <= abs(n2 - nelec_target) else (mu2, n2)
+    _log(f"  ebimp mu search: the density jumps from {n1:.6f} to {n2:.6f} within {mu2 - mu1:.2e} Ha of "
+         f"mu_imp = {mu:.6f} (T = 0 sector change); target {nelec_target:.6f} not reachable within {tolerance}, "
+         f"keeping n = {n:.6f}")
+    return mu, n

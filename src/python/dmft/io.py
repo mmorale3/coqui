@@ -541,23 +541,33 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
     return gw_edmft_params
 
 
-IMPURITY_SOLVERS = ('ctseg', 'c3l')
+IMPURITY_SOLVERS = ('ctseg', 'c3l', 'ebimp')
 
 
 def _check_impurity_solver(solver_params, gw_edmft_params, screen_type):
     """
-    The ``solver`` key of one ``[gw_edmft.edmft.impurity]`` block: "ctseg" (default) or "c3l".
+    The ``solver`` key of one ``[gw_edmft.edmft.impurity]`` block: "ctseg" (default), "c3l" or "ebimp".
 
     C3L (coqui.dmft.c3l) is deterministic and returns no impurity polarizability (Pi_iw = W_iw = Chi_iw = 0), so it
     needs neither the Monte-Carlo cycle keys nor the impurity chemical-potential search (not implemented for it), and
     it may only be used where the bosonic Weiss field does not consume Pi_imp: lattice_solver = "lqsgw" with
     lqsgw.u_mode = "fixed", unless c3l.allow_zero_pi = true is set explicitly.
+
+    ebimp (coqui.dmft.ebimp_solver) is deterministic too (no cycle keys) but returns Chi/Pi/W from the CC density
+    response, so it has no such restriction; its options must be a table (``[gw_edmft.edmft.impurity.ebimp]``), and
+    ``chemical_potential``, if given, a table.
     """
     solver = str(solver_params.get('solver', 'ctseg')).lower()
     if solver not in IMPURITY_SOLVERS:
         raise ValueError(f"[gw_edmft.edmft.impurity] solver must be one of {IMPURITY_SOLVERS} (got {solver!r}).")
     if 'solver' in solver_params:
         solver_params['solver'] = solver
+    if solver == 'ebimp':
+        if not isinstance(solver_params.get('ebimp', {}) or {}, dict):
+            raise ValueError("[gw_edmft.edmft.impurity.ebimp] must be a table of ebimp options.")
+        if 'chemical_potential' in solver_params and not isinstance(solver_params['chemical_potential'], dict):
+            raise ValueError("[gw_edmft.edmft.impurity.chemical_potential] must be a table.")
+        return
     if solver != 'c3l':
         return
     c3l_params = solver_params.get('c3l', {}) or {}
@@ -578,14 +588,14 @@ def _check_impurity_solver(solver_params, gw_edmft_params, screen_type):
 # Need to be careful with non-ct-qmc solver
 def _normalize_solver_params_list(solver_params_list, comm_size):
     """
-    Scale Monte-Carlo cycle counts by MPI communicator size. Deterministic solvers (solver = "c3l") are copied
-    unchanged: they have no cycle keys.
+    Scale Monte-Carlo cycle counts by MPI communicator size. Deterministic solvers (solver = "c3l", "ebimp") are
+    copied unchanged: they have no cycle keys.
     """
     assert isinstance(solver_params_list, list), "solver_params_list must be a list of dictionaries."
     normalized_list = []
     for solver_params in solver_params_list:
         solver_params_norm = deepcopy(solver_params)
-        if str(solver_params_norm.get('solver', 'ctseg')).lower() == 'c3l':
+        if str(solver_params_norm.get('solver', 'ctseg')).lower() in ('c3l', 'ebimp'):
             normalized_list.append(solver_params_norm)
             continue
 

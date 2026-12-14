@@ -45,6 +45,8 @@ if _TRIQS_AVAILABLE:
     pass
   # C3L adapter: needs only TRIQS + scipy here; the C3L library is loaded (or run in its own interpreter) on demand
   from . import c3l
+  # ebimp adapter: the ebimp package itself is imported on first use
+  from . import ebimp_solver
 
 def __getattr__(name):
   if not _TRIQS_AVAILABLE:

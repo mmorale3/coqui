@@ -180,6 +180,12 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                     :mod:`coqui.dmft.c3l`. It needs no Monte Carlo keys, returns
                     ``Pi_iw = W_iw = Chi_iw = 0`` (use it with ``lattice_solver = "lqsgw"``,
                     ``lqsgw.u_mode = "fixed"``) and has no ``chemical_potential`` search.
+                    ``"ebimp"`` = electron-boson coupled cluster (github mmorale3/CC_EDMFT; T = 0,
+                    discrete bath + bosonic modes for the retarded U); options in the ``ebimp``
+                    sub-table (``[gw_edmft.edmft.impurity.ebimp]``, documented in
+                    :mod:`coqui.dmft.ebimp_solver`). No Monte Carlo keys; returns ``Chi_iw``,
+                    ``Pi_iw``, ``W_iw`` from the CC density response; ``chemical_potential`` uses
+                    a T = 0 bisection (stops at density jumps).
 
                 The rest of this section describes TRIQS/CT-SEG. Post-processing options are
                 part of the same impurity-solver parameter block.
@@ -2172,9 +2178,11 @@ def _check_h0_offdiag(h0_sab, gf_struct, solver_params, name):
     blks = coqui_dmft.arr_to_blk_arr(np.asarray(h0_sab), gf_struct)
     inside = max(float(np.abs(b - np.diag(np.diag(b))).max()) for b in blks)
     between = float(np.abs(np.asarray(h0_sab) - coqui_dmft.blk_arr_to_arr(blks, gf_struct)).max())
-    if _impurity_solver_name(solver_params) == 'c3l':
+    solver = _impurity_solver_name(solver_params)
+    if solver in ('c3l', 'ebimp'):
+        kept_by = 'C3L' if solver == 'c3l' else 'ebimp'
         coqui.app_log(1, f"{name}: largest off-diagonal element of h0 inside a solver block {inside*Hartree_eV:.4f} eV "
-                         f"(kept by C3L), between blocks {between*Hartree_eV:.4f} eV (left out by the block structure)")
+                         f"(kept by {kept_by}), between blocks {between*Hartree_eV:.4f} eV (left out by the block structure)")
         return
     coqui.app_log(1, f"{name}: largest off-diagonal element of h0 inside a solver block {inside*Hartree_eV:.4f} eV "
                      f"(CT-SEG ignores it; limit h0_offdiag_max = {lim*Hartree_eV:.4f} eV), between blocks "
@@ -2187,7 +2195,8 @@ def _check_h0_offdiag(h0_sab, gf_struct, solver_params, name):
 
 
 def _impurity_solver_name(solver_params):
-    """Impurity solver of one [gw_edmft.edmft.impurity] block: "ctseg" (default) or "c3l" (validated in io.py)."""
+    """Impurity solver of one [gw_edmft.edmft.impurity] block: "ctseg" (default), "c3l" or "ebimp" (validated in
+    io.py)."""
     return str(solver_params.get('solver', 'ctseg')).lower()
 
 
@@ -2228,6 +2237,9 @@ def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
         coqui.app_log(1, f"Total impurity densities = {imp_density}")
         coqui.app_log(1, f"Convergence of impurity density: {imp_density - target_density}\n")
         return solver_results
+
+    if solver_name == 'ebimp':
+        return _ebimp_inner_loop(h0, delta_iw, u_weiss_iw, h_int, target_density, mu_params, solver_params)
 
     if mu_params is not None:
         dens_solver_params = solver_params.copy()
@@ -2271,6 +2283,31 @@ def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
     coqui.app_log(1, f"Total impurity densities = {imp_density}")
     coqui.app_log(1, f"Convergence of impurity density: {imp_density - target_density}\n")
 
+    return solver_results
+
+
+def _ebimp_inner_loop(h0, delta_iw, u_weiss_iw, h_int, target_density, mu_params, solver_params):
+    """solver = "ebimp": optional impurity mu search (T = 0 bisection, coqui.dmft.ebimp_solver), then the solve."""
+    ebimp = coqui_dmft.ebimp_solver
+    if mu_params is not None:
+        gf_struct = [(bl, gf.target_shape[0]) for (bl, gf) in delta_iw]
+        h0_sab = coqui_dmft.h0_operator_to_array(h0, gf_struct)
+        compute_nelec_fcn = partial(ebimp.compute_nelec_from_ebimp, gf_struct=gf_struct, h0_sab=h0_sab,
+                                    delta_iw=delta_iw, u_weiss_iw=u_weiss_iw, h_int=h_int, **solver_params)
+        mu_imp, _ = ebimp.compute_mu_impurity_t0(
+            target_density, compute_nelec_fcn, tolerance=mu_params.get('tolerance', 0.1), mu0=0.0,
+            step=mu_params.get('step', 0.2), mu_tol=mu_params.get('mu_tol', 1e-4),
+            max_evals=int(mu_params.get('max_evals', 40)))
+        h0_mat_shifted = np.array([h0_mat - np.eye(h0_mat.shape[0])*mu_imp for h0_mat in h0_sab])
+        h0 = coqui_dmft.h0_operator(h0_mat_shifted, gf_struct, force_real=True)
+    else:
+        mu_imp = 0.0
+    solver_results = ebimp.solve_ebimp_imp(delta_iw, h0, u_weiss_iw, h_int, **solver_params)
+    solver_results['mu_imp'] = mu_imp
+    imp_density = sum(occ.sum() for occ in solver_results['orbital_occupations'].values())
+    solver_results['density'] = imp_density
+    coqui.app_log(1, f"Total impurity densities = {imp_density}")
+    coqui.app_log(1, f"Convergence of impurity density: {imp_density - target_density}\n")
     return solver_results
 
 
