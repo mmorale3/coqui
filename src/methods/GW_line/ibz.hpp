@@ -173,7 +173,7 @@ struct ibz_t {
       }
       D[c].resize(nkI);
       for (long k = 0; k < nkI; ++k) {
-        auto [cjg, Dp] = mf.symmetry_rotation(cls[c].isym, k);
+        auto [cjg, Dp] = mf.symmetry_rotation(cls[c].isym, k, 0);  // gw_line is spin-restricted (nspin = 1)
         utils::check(not cjg, "gw_line::ibz_t: symmetry_rotation({}, {}) composes with time reversal at an IBZ k", cls[c].isym, k);
         utils::check(Dp->shape()[0] == nb and Dp->shape()[1] == nb, "gw_line::ibz_t: D({}, {}) is {} x {}, nbnd {}", cls[c].isym,
                      k, Dp->shape()[0], Dp->shape()[1], nb);
