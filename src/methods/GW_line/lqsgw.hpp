@@ -160,7 +160,30 @@ struct lqsgw_step_out_t {
   double z_max    = 0.0;
   double antiherm = 0.0;
   double wmin     = std::numeric_limits<double>::max();
+  double fit_res_p = 0.0, fit_res_h = 0.0;   ///< max over k of max|S - K g| / max|S| at the nodes (particle, hole sector)
 };
+
+namespace detail_lqsgw {
+/// relative residual of one sector fit: max_{z,p,q} |S(z) - sum_l g_l / (z - w_l)| / max |S| (gemm over the flattened nb^2)
+inline double sector_residual(nda::array<ComplexType, 1> const &zeta, nda::array<ComplexType, 3> const &S,
+                              nda::array<double, 1> const &w, nda::array<ComplexType, 3> const &g, long l0, long r) {
+  const long nz = zeta.size(), nb2 = S.extent(1) * S.extent(2);
+  double smax = 0.0;
+  for (auto const &x : S) smax = std::max(smax, std::abs(x));
+  if (smax == 0.0) return 0.0;
+  nda::matrix<ComplexType> K(nz, r), G(r, nb2), Sm(nz, nb2);
+  for (long iz = 0; iz < nz; ++iz)
+    for (long l = 0; l < r; ++l) K(iz, l) = 1.0 / (zeta(iz) - w(l0 + l));
+  for (long l = 0; l < r; ++l)
+    for (long a = 0; a < nb2; ++a) G(l, a) = g.data()[(l0 + l) * nb2 + a];
+  for (long iz = 0; iz < nz; ++iz)
+    for (long a = 0; a < nb2; ++a) Sm(iz, a) = S.data()[iz * nb2 + a];
+  nda::matrix<ComplexType> D = Sm - K * G;
+  double dmax = 0.0;
+  for (auto const &x : D) dmax = std::max(dmax, std::abs(x));
+  return dmax / smax;
+}
+} // namespace detail_lqsgw
 
 /**
  * All k: Hrel (nk, nb, nb) = H0 + F - mu; Sig_p / Sig_h: the rows of this rank (k_rows = their global k; replicated rows:
@@ -184,6 +207,9 @@ inline lqsgw_step_out_t lqsgw_step(boost::mpi3::communicator &comm, nda::array<C
     auto sp = fit_sigma_sectors(bp, bh, zeta, Sp, Sh);   // the real-pole Sigma_c itself: no closure (its noise floor)
     nda::array<ComplexType, 2> Hk(Hrel(k, all, all));
     auto r = lqsgw_kpoint(Hk, sp.w, sp.g, pole_tol, k);
+    // fit_sigma_sectors stores the hole poles first (bh.rank), then the particle poles (bp.rank)
+    out.fit_res_h = std::max(out.fit_res_h, detail_lqsgw::sector_residual(zeta, Sh, sp.w, sp.g, 0, bh.rank));
+    out.fit_res_p = std::max(out.fit_res_p, detail_lqsgw::sector_residual(zeta, Sp, sp.w, sp.g, bh.rank, bp.rank));
     out.Hrel_qp(k, all, all) = r.Hrel_qp;
     out.zqp(k, all)          = r.zqp;
     out.zinv_min             = std::min(out.zinv_min, r.zinv_min);
@@ -198,6 +224,8 @@ inline lqsgw_step_out_t lqsgw_step(boost::mpi3::communicator &comm, nda::array<C
     out.z_max    = comm.all_reduce_value(out.z_max, boost::mpi3::max<>{});
     out.antiherm = comm.all_reduce_value(out.antiherm, boost::mpi3::max<>{});
     out.wmin     = comm.all_reduce_value(out.wmin, boost::mpi3::min<>{});
+    out.fit_res_p = comm.all_reduce_value(out.fit_res_p, boost::mpi3::max<>{});
+    out.fit_res_h = comm.all_reduce_value(out.fit_res_h, boost::mpi3::max<>{});
   }
   return out;
 }

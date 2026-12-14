@@ -2401,10 +2401,10 @@ template <MEMORY_SPACE MEM> gw_line_result_t gw_line_scf_impl(methods::thc_reade
       rec.time      = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       res.history.push_back(rec);
       app_log(1, "iter {:3d} (lqsgw): max|dH_QP| {:.3e} Ha  mu {:.6f} (dmu {:+.4f} eV)  QP gap {:.4f} eV  dSigma {:.2e}  Z_qp(edges) "
-                 "min {:.3f}  Z max {:.3f}  |Sigma basis pole| min {:.3e}  anti-Herm(S0,S1) {:.1e}  [Pi {:.1f}s W {:.1f}s Sigma+QP "
-                 "{:.1f}s total {:.1f}s]",
-              rec.iter, dH, rec.mu, rec.dmu * HA_EV, rec.gap * HA_EV, dS, zmin_edge, lq.z_max, lq.wmin, lq.antiherm, tPi, tW, tS,
-              rec.time);
+                 "min {:.3f}  Z max {:.3f}  |Sigma basis pole| min {:.3e}  anti-Herm(S0,S1) {:.1e}  fit res p/h {:.1e}/{:.1e}  "
+                 "[Pi {:.1f}s W {:.1f}s Sigma+QP {:.1f}s total {:.1f}s]",
+              rec.iter, dH, rec.mu, rec.dmu * HA_EV, rec.gap * HA_EV, dS, zmin_edge, lq.z_max, lq.wmin, lq.antiherm, lq.fit_res_p,
+              lq.fit_res_h, tPi, tW, tS, rec.time);
       if (st.iter == 1) {
         hout_first      = hout;
         have_hout_first = true;
