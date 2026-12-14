@@ -475,6 +475,36 @@ TEST_CASE("gw_line_ibz_scf", "[ibz][scf][gw_line]") {
 }
 
 /**
+ * [ibz][lqsgw]: scheme lqsgw on the symmetric fixture (IBZ: H_QP at the IBZ k, rotated vectors of G_QP) vs the full mesh, 3
+ * iterations. No closure in the loop, so the two meshes agree far below the scgw gate (1e-4 Ha, closure basins); the gate
+ * here is 1e-8 Ha on mu and the QP gap at every iteration.
+ */
+TEST_CASE("gw_line_ibz_lqsgw", "[ibz][scf][lqsgw][gw_line]") {
+  auto &mpi = *utils::make_unit_test_mpi_context();
+  auto fs = make_fix("qe_lih222_sym"), fn = make_fix("qe_lih222");
+  const long niter = 3;
+  auto par = [&](std::string const &o) {
+    auto pt = ibz_scf_params(o, niter);
+    pt.put("scheme", "lqsgw");
+    return pt;
+  };
+  auto A = methods::gw_line::gw_line_scf<HOST_MEMORY>(*fs.thc, *fs.mf, par("ibz_lqsgw_sym"));
+  auto B = methods::gw_line::gw_line_scf<HOST_MEMORY>(*fn.thc, *fn.mf, par("ibz_lqsgw_nosym"));
+  REQUIRE(long(A.history.size()) == niter);
+  REQUIRE(long(B.history.size()) == niter);
+  double dmu = 0.0, dgap = 0.0;
+  for (long i = 0; i < niter; ++i) {
+    dmu  = std::max(dmu, std::abs(A.history[i].mu - B.history[i].mu));
+    dgap = std::max(dgap, std::abs(A.history[i].gap - B.history[i].gap));
+    app_log(1, "  [ibz][lqsgw] it {}: mu {:.12f} / {:.12f}, gap {:.10f} / {:.10f} Ha", i + 1, A.history[i].mu, B.history[i].mu,
+            A.history[i].gap, B.history[i].gap);
+  }
+  app_log(1, "  [ibz][lqsgw] lih222_sym vs lih222 ({} ranks): max |dmu| {:.2e} Ha, max |dgap| {:.2e} Ha", mpi.comm.size(), dmu, dgap);
+  REQUIRE(dmu <= 1e-8);
+  REQUIRE(dgap <= 1e-8);
+}
+
+/**
  * [ibz][kft] perf 7.5c: the IBZ kernels with the k-mesh transforms as FFTs (kmesh_fft.hpp) vs the dense gemms, on the symmetric
  * fixtures with random non-diagonal poles: Pi rows (<= 1e-13); Sigma at the IBZ k from the SAME residues (class sums: placed
  * W(q_eff), G^ shared per block, rows kpos(ks); A^ cache and rebuilt G~) <= 1e-13; the driver on lih223_sym (2 iterations,

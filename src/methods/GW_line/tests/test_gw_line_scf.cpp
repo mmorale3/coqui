@@ -3426,8 +3426,11 @@ TEST_CASE("gw_line_lqsgw_kernel", "[gw_line][lqsgw]") {
     return S;
   };
   auto r        = methods::gw_line::lqsgw_kpoint(H, w, g, 1e-4, 0);
-  const double h = 1e-5;
-  auto dS       = nda::array<ComplexType, 2>((sigma(h) - sigma(-h)) / (2.0 * h));
+  // Richardson-extrapolated central difference (truncation O(h^4)); the plain central difference at h = 1e-5 is off by
+  // h^2 Sigma'''(0) / 6 ~ 4e-8 for poles at 0.2 Ha
+  const double h = 1e-4;
+  auto cd       = [&](double x) { return nda::array<ComplexType, 2>((sigma(x) - sigma(-x)) / (2.0 * x)); };
+  auto dS       = nda::array<ComplexType, 2>((4.0 * cd(0.5 * h) - cd(h)) / 3.0);
   REQUIRE(nda::max_element(nda::abs(r.S0 - sigma(0.0))) < 1e-13);
   REQUIRE(nda::max_element(nda::abs(r.S1 - dS)) < 1e-8);
   REQUIRE(r.antiherm < 1e-14);
