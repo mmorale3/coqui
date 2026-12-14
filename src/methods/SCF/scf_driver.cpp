@@ -309,12 +309,24 @@ auto scf_loop(MBState &mb_state, dyson_type &dyson, eri_t &mb_eri, const imag_ax
     if (iter_solver != nullptr) {
       // Hand the in-memory previous iterate to mixing when we kept one; it
       // falls back to the checkpoint read when we did not.
+      // The snapshot of the FIRST iteration of this call is what the restart read. It is the previous scf iterate
+      // only when the restart came from "scf/iter(output_iter-1)". A GW+EDMFT cycle restarts from the "embed" group,
+      // whose Sigma carries the upfolded Sigma_imp - Sigma_DC: mixing against it keeps (1 - mixing) of the impurity
+      // correction in "scf", and dmft_embed adds the correction again, so it piles up to 1/mixing times itself
+      // (found 13 Nov 2026 in La2CuO4: non-causal hybridization, Monte Carlo sign loss). There the damping must read
+      // "scf/iter(output_iter-1)" from the checkpoint, as it did before the snapshot existed.
+      const bool prev_is_scf = (output_iter > output_iter_init) or
+                               (restart and input_grp == "scf" and input_iter == output_iter - 1);
+      const bool use_prev = sF_prev.has_value() and sSigma_prev.has_value() and prev_is_scf;
+      if (sSigma_prev.has_value() and not prev_is_scf and output_iter > 1)
+        app_log(2, "  [scf] the restart iterate ({}/iter{}) is not scf/iter{}: damping reads the previous scf iterate "
+                   "from the checkpoint.", input_grp, input_iter, output_iter - 1);
       std::tie(F_conv, Sigma_conv) = solve_iterative(*mpi, *iter_solver, output_iter,
                                                      mb_state.coqui_prefix,
                                                      sF_skij, sSigma_tskij, &FT,
                                                      {"scf", "F_skij", "Sigma_tskij"},
-                                                     sF_prev.has_value() ? &sF_prev.value() : nullptr,
-                                                     sSigma_prev.has_value() ? &sSigma_prev.value() : nullptr);
+                                                     use_prev ? &sF_prev.value() : nullptr,
+                                                     use_prev ? &sSigma_prev.value() : nullptr);
     }
     Timer.stop("ITERATIVE");
 
