@@ -323,6 +323,8 @@ namespace solvers {
 
   public:
     void set_crpa_qp_bands(long first, long last) { _crpa_qp_band_first = first; _crpa_qp_band_last = last; }
+    void set_crpa_qp_weighted(bool weighted) { _crpa_qp_weighted = weighted; }
+    void set_crpa_qp_active_wannier(std::string file) { _crpa_qp_active_wannier = file; }
 
   private:
     const imag_axes_ft::IAFT* _ft = nullptr;
@@ -332,6 +334,11 @@ namespace solvers {
     // crpa_qp active states: 0-based QP band range in energy order, inclusive. -1: choose by projector weight.
     long _crpa_qp_band_first = -1;
     long _crpa_qp_band_last = -1;
+    // crpa_qp weighted variant: every eigenstate of G is removed with its projector weight p (P_active ~ p_i p_j).
+    bool _crpa_qp_weighted = false;
+    // crpa_qp active states by weight in a second projector file (all its orbitals; "" = off): for an active
+    // manifold that is not a fixed band range at every k (e.g. a folded cell where another band crosses it).
+    std::string _crpa_qp_active_wannier = "";
 
     std::string _div_treatment;
     // CVV head (div_treatment = "cvv"): R-shell truncation tolerance handed to

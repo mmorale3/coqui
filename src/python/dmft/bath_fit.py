@@ -171,6 +171,76 @@ def fit_impurity_results_boson(imp_res, iaft, causal_params):
     imp_res["W_iw_data"][0] = fit_res["W_iw_data"]
 
 
+def causal_pole_fit_fermion(A_iw, iw_mesh, wmax, npole):
+    """
+    Fit a scalar fermionic function that decays as 1/iw by sum_p w_p / (iw - eps_p) with w_p >= 0,
+    on a fixed grid of npole real-frequency poles, symmetric and log-spaced in [-wmax, -1e-4] and
+    [1e-4, wmax], by non-negative least squares on the real and imaginary parts.
+    Returns the fit on iw_mesh, the pole grid and the weights.
+    """
+    from scipy.optimize import nnls
+    x = np.geomspace(1e-4, wmax, npole // 2)
+    eps = np.concatenate([-x[::-1], x])
+    K = 1.0 / (iw_mesh[:, None] - eps[None, :])
+    A = np.vstack([K.real, K.imag])
+    b = np.concatenate([A_iw.real, A_iw.imag])
+    weights, _ = nnls(A, b, maxiter=50 * A.shape[1])
+    return K @ weights, eps, weights
+
+
+def fit_impurity_results_fermion(imp_res, iaft, causal_params):
+    """
+    Causal fit of the impurity self-energy (opt-in, ``sigma_causal_fit = true``).
+
+    Each diagonal element of the dynamic part ``Sigma_iw_data`` (Sigma - Sigma_infty, decaying as
+    1/iw) is replaced by a sum of poles with non-negative weights inside the IR window
+    (``causal_pole_fit_fermion``). Without it, Monte Carlo noise in Sigma_imp carried onto the IR
+    mesh becomes a pole expansion with weights of both signs: the embedded lattice G is then not
+    representable on the IR grid, its high-frequency tail is noisy, and extract_h0_and_delta's
+    extrapolation of the next Weiss field puts a large constant into Delta (SrVO3, beta = 1000:
+    h0 off by 1.5 eV, CT-SEG sign ~0). On that case the fit keeps Im Sigma(iw_0) to 1e-4 eV and
+    differs from the raw data by at most 0.06 eV, in the noisy 0.4-1.5 Ha range.
+
+    Only diagonal blocks are supported (off-diagonal elements must vanish); a matrix-valued fit
+    needs positive semidefinite weights and is not implemented, so such input raises.
+    Sigma_infty is not touched. Keys: ``sigma_npole`` (default 200), ``sigma_pole_wmax``
+    (default: the IR window w_max).
+    """
+    if causal_params is None or not causal_params.get("sigma_causal_fit", False):
+        return
+    npole = int(causal_params.get("sigma_npole", 200))
+    wmax = float(causal_params.get("sigma_pole_wmax", iaft.wmax))
+
+    fit_blk = None
+    if mpi.is_master_node():
+        wn = iaft.wn_mesh('f')
+        iw = 1j * wn * np.pi / iaft.beta
+        w0 = np.where(wn == 1)[0][0]
+        low = np.abs(wn) <= np.median(np.abs(wn))
+        fit_blk, dev_all, dev_low, im0 = [], 0.0, 0.0, []
+        for b, blk in enumerate(imp_res['Sigma_iw_data']):
+            norb = blk.shape[-1]
+            offd = np.abs(blk - blk * np.eye(norb)[None]).max() if norb > 1 else 0.0
+            if offd > 1e-10 * max(np.abs(blk).max(), 1e-300):
+                raise NotImplementedError(
+                    f"fit_impurity_results_fermion: block {b} of Sigma_imp has off-diagonal elements "
+                    f"(max {offd:.3e}); the causal fit handles diagonal blocks only.")
+            out = np.zeros_like(blk)
+            for a in range(norb):
+                fit, _, _ = causal_pole_fit_fermion(blk[:, a, a], iw, wmax, npole)
+                out[:, a, a] = fit
+                dev = np.abs(fit - blk[:, a, a])
+                dev_all, dev_low = max(dev_all, dev.max()), max(dev_low, dev[low].max())
+                im0.append((blk[w0, a, a].imag, fit[w0].imag))
+            fit_blk.append(out)
+        im0 = np.array(im0)
+        app_log(1, f"Causal fit of the impurity self-energy ({npole} poles in [-{wmax}, {wmax}] a.u.):\n"
+                   f"  max |Sigma_fit - Sigma| (all / lower half of |w_n|) = {dev_all:.4e} / {dev_low:.4e} a.u.\n"
+                   f"  orbital-mean Im Sigma(iw_0): raw {im0[:, 0].mean():.6e}, fit {im0[:, 1].mean():.6e} a.u.\n")
+
+    imp_res['Sigma_iw_data'] = mpi.bcast(fit_blk)
+
+
 def fit_local_results_boson(local_res, iaft, causal_params):
     if causal_params is None:
         return

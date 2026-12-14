@@ -61,8 +61,12 @@ namespace methods {
     }
     sB_qIPab.win().fence();
     sB_qIPab.all_reduce();
+    // Spin average. B is the projector of the spin-independent pair density a*(r) b(r) on the THC auxiliary basis:
+    // with two spins the sum above runs over both, so the normalization is 1/(ns*nqpts). Dividing by nqpts alone
+    // doubles B for ns = 2 and makes every downfolded interaction four times too large (27 Nov 2026, AF runs).
+    // For spin-dependent impurity orbitals this is the spin average of the two projectors.
     if (mpi->node_comm.root())
-      B_qIPab() /= nqpts;
+      B_qIPab() /= (ns*nqpts);
     mpi->node_comm.barrier();
 
     return sB_qIPab;
@@ -135,8 +139,12 @@ namespace methods {
     }
     sB_qIPab.win().fence();
     sB_qIPab.all_reduce();
+    // Spin average. B is the projector of the spin-independent pair density a*(r) b(r) on the THC auxiliary basis:
+    // with two spins the sum above runs over both, so the normalization is 1/(ns*nqpts). Dividing by nqpts alone
+    // doubles B for ns = 2 and makes every downfolded interaction four times too large (27 Nov 2026, AF runs).
+    // For spin-dependent impurity orbitals this is the spin average of the two projectors.
     if (mpi->node_comm.root())
-      B_qIPab() /= nqpts;
+      B_qIPab() /= (ns*nqpts);
     mpi->node_comm.barrier();
 
     return sB_qIPab;

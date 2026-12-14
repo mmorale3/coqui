@@ -36,7 +36,12 @@ Data structure for DMFT state
 # TODO use coqui MPIHandler? or triqs mpi wrapper?
 
 def _mix_into(curr, prev, mixing_factor=0.7):
-    """In-place: handles ndarray OR list-of-ndarrays; falls back to object algebra."""
+    """
+    In place where the dtypes allow it: handles ndarray OR list-of-ndarrays; falls back to object algebra.
+    Returns the mixed object. A real ``curr`` mixed with a complex ``prev`` (e.g. the analytic density-density
+    Sigma_infty of a one-orbital impurity against a complex DC term) cannot be updated in place, so the caller
+    must store the returned value.
+    """
     # list of arrays
     if isinstance(curr, list) and isinstance(prev, list):
         if len(curr) != len(prev):
@@ -45,25 +50,30 @@ def _mix_into(curr, prev, mixing_factor=0.7):
             if isinstance(c, np.ndarray) and isinstance(p, np.ndarray):
                 if c.shape != p.shape:
                     raise ValueError(f"Shape mismatch at list[{i}]: {c.shape} vs {p.shape}")
-                c *= mixing_factor
-                c += (1 - mixing_factor) * p
+                if np.can_cast(np.result_type(c, p), c.dtype, casting='same_kind'):
+                    c *= mixing_factor
+                    c += (1 - mixing_factor) * p
+                else:
+                    curr[i] = mixing_factor * c + (1 - mixing_factor) * p
             else:
                 # fall back to reassignment (TRIQS objects or scalars)
                 curr[i] = mixing_factor * c + (1 - mixing_factor) * p
-        return
+        return curr
 
     # plain ndarray
     if isinstance(curr, np.ndarray) and isinstance(prev, np.ndarray):
         if curr.shape != prev.shape:
             raise ValueError(f"Shape mismatch: {curr.shape} vs {prev.shape}")
+        if not np.can_cast(np.result_type(curr, prev), curr.dtype, casting='same_kind'):
+            return mixing_factor * curr + (1 - mixing_factor) * prev
         curr *= mixing_factor
         curr += (1 - mixing_factor) * prev
-        return
+        return curr
 
     # fallback: rely on object algebra (e.g., TRIQS Gf/BlockGf support)
     curr *= mixing_factor
     curr += (1 - mixing_factor) * prev
-    return
+    return curr
 
 
 def save_impurity_results(solver_results, solver_chkpt, iteration=-1, impurity_index=-1):
@@ -324,7 +334,7 @@ class DMFTState(object):
                         raise KeyError(f"Missing key '{imp}' for impurity {imp_idx} during damping.")
                     if dc not in res:
                         raise KeyError(f"Missing key '{dc}' for impurity {imp_idx} during damping.")
-                    _mix_into(res[imp], res[dc], mixing)
+                    res[imp] = _mix_into(res[imp], res[dc], mixing)
             return
         
         app_log(2, f"Mixing impurity results with the previous iteration for impurities {impurity_indices}\n")
@@ -341,4 +351,4 @@ class DMFTState(object):
             for key in keys_to_damp:
                 if key not in res or key not in res_prev:
                     raise KeyError(f"Missing key '{key}' for impurity {imp_idx} during damping.")
-                _mix_into(res[key], res_prev[key], mixing)
+                res[key] = _mix_into(res[key], res_prev[key], mixing)

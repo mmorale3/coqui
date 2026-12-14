@@ -487,13 +487,40 @@ def eval_gw_dc_t(G_tsab, W_tabcd):
     return sigma_tsab
 
 
+def dd_mask_w(W_abcd):
+    """
+    Density-density part of a four-index interaction in the product basis: keeps W[a, a, b, b] (the elements that
+    couple the densities n_a and n_b), zero elsewhere. With it eval_gw_dc_t gives Sigma_ij = -G_ij W[i, i, j, j]:
+    the GW self-energy of an impurity whose retarded interaction is density-density only (CT-SEG without screen_j).
+    The full tensor adds -sum_{a != i} G_aa W[a, i, a, i] (retarded exchange-type elements), which such a solver
+    does not generate. Used by solve_gw_dc(dd_dynamic=True) (lqsgw.dc_dd, 2026-12-14).
+    """
+    n = W_abcd.shape[-1]
+    m = np.zeros((n,) * 4)
+    for a in range(n):
+        for b in range(n):
+            m[a, a, b, b] = 1.0
+    return W_abcd * m
+
+
+def spin_flip_blocks(blk_arr, gf_struct, gf_struct_out=None):
+    """Block list of a two-spin quantity with the two spins exchanged (iter_alg.af_pair, 2026-12-14): the blocks
+    of spin 0 take the values of spin 1 and vice versa; leading axes (frequency) are kept."""
+    a = np.asarray(coqui_dmft.blk_arr_to_arr(blk_arr, gf_struct))
+    if a.shape[-3] != 2:
+        raise RuntimeError(f"spin_flip_blocks: needs two spin blocks (got {a.shape[-3]}).")
+    return coqui_dmft.arr_to_blk_arr(np.ascontiguousarray(a[..., ::-1, :, :]),
+                                     gf_struct if gf_struct_out is None else gf_struct_out)
+
+
 def solve_gw_dc(G_t, V, W_t, u_weiss_iw, iaft, density_only=True,
-                *, gf_struct=None):
-    # TODO density-density approximation to V and W_t
+                *, gf_struct=None, dd_dynamic=False):
+    # dd_dynamic (lqsgw.dc_dd): the dynamic GW double counting keeps the density-density elements of W_t only
+    # (dd_mask_w); the static part (Hartree at U(0) + V, exchange with the bare V) is unchanged.
     dm = -iaft.tau_interpolate(G_t, iaft.beta, stats='f')[0]
     vhf_dc = eval_hf_dc(dm, V, u_weiss_iw[0]+V)
     
-    sigma_dc_iw = iaft.tau_to_w(eval_gw_dc_t(G_t, W_t), stats='f')
+    sigma_dc_iw = iaft.tau_to_w(eval_gw_dc_t(G_t, dd_mask_w(W_t) if dd_dynamic else W_t), stats='f')
 
     # (niw, norb, norb) if density_only else (niw, norb, norb, norb, norb)
     pi_dc_iw = iaft.tau_to_w_phsym(eval_pi_rpa(G_t, density_only=density_only), stats='b')

@@ -102,6 +102,52 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
     div_treatment = gw_edmft_group.pop('div_treatment', 'gygi')
     outdir = gw_edmft_group.pop('outdir', './')
     prefix = gw_edmft_group.pop('prefix', 'coqui')
+    # mu_tolerance (electrons per cell; C++ default 1e-9) and mu_update_alg ("midpoint", the C++ default of these steps,
+    # or "bisection"): the electron-count tolerance and algorithm of every LATTICE chemical-potential search of the
+    # workflow -- the embedding Dyson steps (dmft_embed), the lattice GW / qpGW / LQSGW steps, and the auxiliary
+    # lattices of the reference propagators (ghost_ref, mott_ref take them from the dmft_embed block). Absent = the C++
+    # defaults, as before 2026-11-28. Why: these lattices mix self-energies that are not derived from one functional
+    # (static quasiparticle H, dynamic impurity Sigma, static double counting), so the electron count inside a gap is
+    # not the integer target but off by ~0.01-0.05 electrons. An exact-count search then has no solution in the gap
+    # and puts mu on a band edge (two-spin AF runs a1_gh of 27 Nov: +0.66 eV in the first ghost cycle of Pr2CuO4, the
+    # thermally doped carriers then collect on one Cu). "midpoint" returns the centre of the interval where
+    # |N - N0| < mu_tolerance: with a tolerance above the count offset that is the middle of the gap; in a metal the
+    # interval is 2 mu_tolerance / DOS wide and the result is the exact-count mu to that accuracy. The impurity
+    # chemical_potential.tolerance is a different knob (mu_imp of the solver).
+    mu_keys = {}
+    if 'mu_tolerance' in gw_edmft_group:
+        mu_keys['mu_tolerance'] = float(gw_edmft_group.pop('mu_tolerance'))
+        if not mu_keys['mu_tolerance'] > 0.0:
+            raise ValueError(f"'mu_tolerance' must be positive (got {mu_keys['mu_tolerance']}).")
+    if 'mu_update_alg' in gw_edmft_group:
+        mu_keys['mu_update_alg'] = str(gw_edmft_group.pop('mu_update_alg')).lower()
+        if mu_keys['mu_update_alg'] not in {'midpoint', 'bisection'}:
+            raise ValueError(f"'mu_update_alg' must be \"midpoint\" or \"bisection\" (got {mu_keys['mu_update_alg']!r}).")
+    if mu_keys.get('mu_tolerance', 0.0) > 1e-6 and mu_keys.get('mu_update_alg', 'midpoint') != 'midpoint':
+        raise ValueError("a finite 'mu_tolerance' needs mu_update_alg = \"midpoint\": \"bisection\" stops at the first mu "
+                         "within the tolerance, which depends on the starting point, not at the centre of the interval.")
+    # mu_hold (electrons per cell; absent = off; added 2026-12-13): the lattice steps that carry the impurity
+    # self-energy -- the embedding Dyson steps of the main lattice (dmft_embed) and the lattice GW step on G_M
+    # (lqsgw full_g) -- KEEP the chemical potential stored in the checkpoint while |N - N0| < mu_hold. No new C++: these
+    # steps get mu_update_alg = "bisection" with mu_tolerance = mu_hold, and the bisection returns its starting value
+    # when the count is already within the tolerance. The auxiliary lattices (static double counting only; metals)
+    # and the plain lattice GW / qpGW / LQSGW steps keep the exact-count search.
+    # Why: in a paramagnetic Mott state the gap of these lattices comes from the pole of the dynamic impurity
+    # self-energy, which is referenced to mu. A search at fixed Sigma(i omega) therefore moves the gap with the trial
+    # mu: N(mu) is a straight line with no plateau, the "midpoint" interval is symmetric about the exact-count root and
+    # a finite mu_tolerance does not move mu (scoc / ccoc tests of 13 Dec 2026). The position of mu inside the gap is
+    # then set by the self-consistency alone (exact count drifts it to a band edge). With mu_hold the position is an
+    # input: set embed/iter{final}/mu of the checkpoint to the wanted value and the impurity relaxes to it (the count
+    # deviation |N - N0| of the first cycles decays as Sigma_imp follows). Not compatible with mu_tolerance /
+    # mu_update_alg, nor with ghost.fold_cut.
+    hold_keys = dict(mu_keys)
+    if 'mu_hold' in gw_edmft_group:
+        mu_hold = float(gw_edmft_group.pop('mu_hold'))
+        if not mu_hold > 0.0:
+            raise ValueError(f"'mu_hold' must be positive (got {mu_hold}).")
+        if mu_keys:
+            raise ValueError("'mu_hold' cannot be combined with 'mu_tolerance' / 'mu_update_alg'.")
+        hold_keys = {'mu_tolerance': mu_hold, 'mu_update_alg': 'bisection'}
     # restart = False implies the workflow will start from a fresh checkpoint where both GW and EDMFT parts start from scratch;
     # this is not available yet in the current implementation as the GW part is always assumed to restart from a previous checkpoint.
     restart = gw_edmft_group.pop('restart', True)
@@ -124,11 +170,68 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
     gw_mixing = iter_params.pop('gw_mixing', iter_params.get('mixing', 0.3))
     edmft_mixing = iter_params.pop('edmft_mixing', iter_params.get('mixing', 0.3))
     edmft_mix_in_first_iter = iter_params.pop('edmft_mix_in_first_iter', True)
+    # iter_alg.seed = { delta (eV), eps (eV, 0), hold (cycles, 1), orbitals ("auto" | [i, ...]), impurities ([0]) }:
+    # Mott-pole seed of the impurity self-energy (scf_driver._seed_mott_pole); python side only.
+    seed = iter_params.pop('seed', None)
+    if seed is not None:
+        seed = dict(seed)
+        unknown = set(seed) - {'delta', 'eps', 'hold', 'orbitals', 'impurities'}
+        if unknown or 'delta' not in seed:
+            raise ValueError(f"'iter_alg.seed': needs 'delta' (eV); unknown keys {sorted(unknown)} "
+                             f"(valid: delta, eps, hold, orbitals, impurities).")
+        if float(seed['delta']) <= 0.0 or int(seed.get('hold', 1)) < 1:
+            raise ValueError("'iter_alg.seed': delta must be > 0 and hold >= 1.")
+    # iter_alg.af_seed = { h (eV), hold (cycles, 1), orbitals ([0]), signs ([1, -1]) }: staggered (antiferromagnetic)
+    # floor on the spin splitting of the stored static impurity self-energy (scf_driver._seed_af); two-spin mean field
+    # only; python side only.
+    af_seed = iter_params.pop('af_seed', None)
+    if af_seed is not None:
+        af_seed = dict(af_seed)
+        unknown = set(af_seed) - {'h', 'hold', 'orbitals', 'signs'}
+        if unknown or 'h' not in af_seed:
+            raise ValueError(f"'iter_alg.af_seed': needs 'h' (eV); unknown keys {sorted(unknown)} "
+                             f"(valid: h, hold, orbitals, signs).")
+        if float(af_seed['h']) <= 0.0 or int(af_seed.get('hold', 1)) < 1:
+            raise ValueError("'iter_alg.af_seed': h must be > 0 and hold >= 1.")
+        if any(int(s) not in (-1, 0, 1) for s in af_seed.get('signs', [1, -1])):
+            raise ValueError("'iter_alg.af_seed': signs must be +1, -1 or 0 (one per impurity).")
+    # iter_alg.u_tracking (bool): impurity levels follow the Weiss interaction of the current cycle
+    # (scf_driver._u_tracking_weiss); python side only.
+    u_tracking = bool(iter_params.pop('u_tracking', False))
+    # iter_alg.af_pair (bool, False; 2026-12-14): two-sublattice antiferromagnet with exactly two impurities.
+    # Impurity 0 is solved; impurity 1 takes its results with the two spins exchanged (scf_driver._af_pair_copy,
+    # ghost_ref: the double counting too). Two-spin mean field only; python side only.
+    af_pair = iter_params.pop('af_pair', False)
+    if not isinstance(af_pair, bool):
+        raise ValueError(f"'iter_alg.af_pair' must be true or false (got {af_pair!r}).")
+    # iter_alg.u_scale (float, 1.0; DIAGNOSTIC, lattice_solver "gw" only): the bosonic Weiss field of every cycle is
+    # U(i nu) = V + u_scale (U(i nu) - V), i.e. its screening is scaled, bare V untouched (scf_driver._edmft_loop).
+    # The dynamic GW double counting keeps the lattice W_loc, so the run is not a GW+EDMFT fixed point for
+    # u_scale != 1: it answers "what would the loop do with a larger impurity interaction". python side only.
+    imp_u_scale = float(iter_params.pop('u_scale', 1.0))
+    if not imp_u_scale > 0.0:
+        raise ValueError(f"'iter_alg.u_scale' must be positive (got {imp_u_scale}).")
+    # iter_alg.h0_tail_mult (int, 10 = the behaviour before 2026-11-15): high_freq_multiplier of
+    # weiss.extract_h0_and_delta, i.e. how far beyond the Matsubara grid the Weiss field is extrapolated to read the
+    # static level h0. 1 = evaluate at the last grid frequencies (still through the IR basis). 0 = no interpolation:
+    # least-squares t + c/w^2 on the raw values at the three highest grid frequencies
+    # (scf_driver._extract_h0_and_delta, 2026-11-16). python side only.
+    h0_tail_mult = int(iter_params.pop('h0_tail_mult', 10))
+    if h0_tail_mult < 0:
+        raise ValueError(f"'iter_alg.h0_tail_mult' must be >= 0 (got {h0_tail_mult}).")
     gw_iter_params = iter_params.copy()
     gw_iter_params['mixing'] = gw_mixing
     edmft_iter_params = iter_params.copy()
     edmft_iter_params['mixing'] = edmft_mixing
     edmft_iter_params['mix_in_first_iter'] = edmft_mix_in_first_iter
+    if seed is not None:
+        edmft_iter_params['seed'] = seed
+    if af_seed is not None:
+        edmft_iter_params['af_seed'] = af_seed
+    edmft_iter_params['u_tracking'] = u_tracking
+    edmft_iter_params['af_pair'] = af_pair
+    edmft_iter_params['u_scale'] = imp_u_scale
+    edmft_iter_params['h0_tail_mult'] = h0_tail_mult
 
     # GW parameters
     if lattice_solver == 'gw' and gw_iter_per_loop > 0:
@@ -139,7 +242,8 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
             'screen_type': screen_type,
             'niter': 1,
             'div_treatment': div_treatment,
-            'iter_alg': gw_iter_params
+            'iter_alg': gw_iter_params,
+            **mu_keys
         }
 
     # qpGW lattice-stage parameters. The input's 'qpgw' section carries the qp/mode-A
@@ -162,7 +266,8 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
             # of 1 would freeze a single-iteration (G0W0-class) H_eff silently.
             'niter': 10,
             'div_treatment': div_treatment,
-            'iter_alg': gw_iter_params
+            'iter_alg': gw_iter_params,
+            **mu_keys
         }
         if outer_loop == 'option2':
             # The stage runs INSIDE every outer cycle, so it takes `outer_qpgw_niter` qp
@@ -189,15 +294,64 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
                 f"{{\"rpa\", \"gw_edmft\"}} (got {screen_type!r})."
             )
         lq = deepcopy(gw_edmft_group.pop('lqsgw', {}))
-        unknown = set(lq) - {'run_lattice', 'lattice', 'full_g', 'u'}
+        valid = {'run_lattice', 'lattice', 'full_g', 'u', 'bath', 'u_scale', 'u_greens', 'u_mode', 'dc_g',
+                 'dc_dynamic', 'dc_shift', 'dc_w', 'dc_dd', 'reference', 'mott', 'ghost'}
+        unknown = set(lq) - valid
         if unknown:
-            raise ValueError(f"'lqsgw' section: unknown keys {sorted(unknown)} "
-                             f"(valid: run_lattice, lattice, full_g, u).")
+            raise ValueError(f"'lqsgw' section: unknown keys {sorted(unknown)} (valid: {', '.join(sorted(valid))}).")
+        # Opt-in variants (defaults = the Stage 1a scheme):
+        #   u_scale  (float, 1.0): U(i nu) = V + u_scale (U_crpa(i nu) - V), a screening-scaled U (diagnostic scan)
+        #   u_greens ("qp"): "embed" computes the crpa U on the latest embedded G (embed/final_iter) instead of G_qp
+        #   u_mode   ("fixed"): "edmft" updates U = [W_emb^-1 + Pi_imp]^-1 every iteration, W_emb the RPA W of G_qp
+        #            with P_qp + P^dag (Pi_imp - Pi_DC) P (the GW+EDMFT bosonic condition on the frozen lattice);
+        #            the double counting keeps the lattice's own W_loc[G_qp]
+        #   dc_g     ("qp"): "bath" evaluates the GW double counting on the bath G_loc instead of G_qp,loc
+        #   dc_dynamic ("gw"): "lattice" replaces the dynamic DC -G_loc W_loc by the local projection of the bath
+        #            lattice's own Sigma_c (sum_k P Sigma_c,k P^dag; the GW+DMFT prescription of Biermann et al. 2003),
+        #            so the embedded lattice's local self-energy is exactly Sigma_imp; the static DC is unchanged
+        #   dc_shift (float, 0.0, eV): constant added to the diagonal of the static DC of every impurity orbital,
+        #            a rigid shift of the correlated levels against the uncorrelated ones (positive lowers them);
+        #            a sensitivity diagnostic for charge-transfer systems, not part of the ab initio scheme;
+        #            needs corr_only = false (the static terms are not embedded otherwise)
+        #   dc_w     ("lattice"): "imp" evaluates the GW double counting with the impurity's own screened interaction
+        #            W_imp = U [I - Pi_imp U]^-1 of the current solve instead of the lattice W_loc, so that
+        #            Sigma_imp - Sigma_DC is the beyond-GW (vertex) part of the impurity self-energy: the GW+EDMFT DC
+        #            functional Phi_GW[G_loc, W_loc] at the impurity fixed point W_loc = W_imp
+        u_scale = float(lq.get('u_scale', 1.0))
+        if not u_scale > 0.0:
+            raise ValueError(f"'lqsgw.u_scale' must be positive (got {u_scale}).")
+        u_greens = lq.get('u_greens', 'qp')
+        if u_greens not in {'qp', 'embed'}:
+            raise ValueError(f"'lqsgw.u_greens' must be \"qp\" or \"embed\" (got {u_greens!r}).")
+        u_mode = lq.get('u_mode', 'fixed')
+        if u_mode not in {'fixed', 'edmft'}:
+            raise ValueError(f"'lqsgw.u_mode' must be \"fixed\" or \"edmft\" (got {u_mode!r}).")
+        if u_mode == 'edmft' and screen_type != 'gw_edmft':
+            raise ValueError("'lqsgw.u_mode' = \"edmft\" needs screen_type = \"gw_edmft\" (the impurity Pi).")
+        dc_g = lq.get('dc_g', 'qp')
+        if dc_g not in {'qp', 'bath'}:
+            raise ValueError(f"'lqsgw.dc_g' must be \"qp\" or \"bath\" (got {dc_g!r}).")
+        dc_dynamic = lq.get('dc_dynamic', 'gw')
+        if dc_dynamic not in {'gw', 'lattice'}:
+            raise ValueError(f"'lqsgw.dc_dynamic' must be \"gw\" or \"lattice\" (got {dc_dynamic!r}).")
+        dc_shift = float(lq.get('dc_shift', 0.0))
+        # lqsgw.dc_dd (bool, False; 2026-12-14): the dynamic GW double counting uses the density-density elements
+        # of W_loc only (weiss.dd_mask_w), the diagrams a density-density solver (CT-SEG, screen_j = false) holds.
+        dc_dd = lq.get('dc_dd', False)
+        if not isinstance(dc_dd, bool):
+            raise ValueError(f"'lqsgw.dc_dd' must be true or false (got {dc_dd!r}).")
+        dc_w = lq.get('dc_w', 'lattice')
+        if dc_w not in {'lattice', 'imp'}:
+            raise ValueError(f"'lqsgw.dc_w' must be \"lattice\" or \"imp\" (got {dc_w!r}).")
+        bath = lq.get('bath', 'full')
+        if bath not in {'full', 'qp'}:
+            raise ValueError(f"'lqsgw.bath' must be \"full\" (h_HF + Sigma_c^lat(iw), the plan's form) or \"qp\" "
+                             f"(H_qp, the LQSGW+DMFT form) (got {bath!r}).")
         lattice = {'outdir': outdir, 'prefix': prefix, 'restart': True, 'niter': 40,
-                   'div_treatment': div_treatment, 'screen_type': 'rpa', 'iter_alg': gw_iter_params}
+                   'div_treatment': div_treatment, 'screen_type': 'rpa', 'iter_alg': gw_iter_params, **mu_keys}
         lattice.update(lq.get('lattice', {}))
         full_g = {'outdir': outdir, 'prefix': prefix, 'restart': True, 'niter': 1,
-                  'div_treatment': div_treatment, 'iter_alg': {'alg': 'damping', 'mixing': 1.0}}
+                  'div_treatment': div_treatment, 'iter_alg': {'alg': 'damping', 'mixing': 1.0}, **hold_keys}
         full_g.update(lq.get('full_g', {}))
         if full_g['niter'] != 1:
             raise ValueError("'lqsgw.full_g.niter' must be 1: the step is one Dyson solve on G_qp, not a GW loop.")
@@ -206,8 +360,125 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
         u.update(lq.get('u', {}))
         if 'crpa' not in u['screen_type']:
             raise ValueError(f"'lqsgw.u.screen_type' must be a constrained RPA type (got {u['screen_type']!r}).")
-        gw_edmft_params['lqsgw'] = {'run_lattice': lq.get('run_lattice', True),
-                                    'lattice': lattice, 'full_g': full_g, 'u': u}
+        # reference ("qp"): the propagator every lattice diagram is evaluated on. "mott" replaces G_qp by
+        #   G_M = [iw + mu_M - H_qp - P^dag Sigma_M(iw) P]^-1, Sigma_M a causal local pole self-energy fixed by
+        #   G_M,loc = G_loc and updated every outer cycle (coqui.dmft.mott_ref). Per cycle: lattice = one-shot GW on
+        #   G_M, DC = the same local diagrams on G_M,loc (W_loc of G_M), U = crpa on G_M (u_mode fixed) or the EDMFT U
+        #   with the lattice W including P^dag (Pi_imp - Pi_DC) P (u_mode edmft).
+        #   mott = { mixing (0.5), first_mixing (1.0), npole (200), pole_wmax (IR w_max), offdiag_tol (1e-2),
+        #            lattice_pi (u_mode == "edmft"), n_update (1: Sigma_M updates per cycle against the same G_loc) }
+        #   "ghost" (coqui.dmft.ghost_ref): ghost-QSGW+EDMFT. Every outer cycle the lattice is re-derived from GW on
+        #   the embedded lattice G (= G_M, the physical block of the resolvent of the static H_x(k) extended by one
+        #   ghost orbital per pole of the causally fitted Sigma_imp): Sigma_x(k) = h_HF[gamma_M] + Sigma_c[G_M, W]
+        #   - P^dag Sigma_DC^c[G_M,loc, W_loc] P, mapped to a static hermitian H_x(k) (LQSGW linearization, or static),
+        #   and the bath is H_x(k) + P^dag (Sigma_imp - Sigma_DC,inf) P with no dynamic DC: causal by construction.
+        #   Needs a warm start from a Stage 1a run (embed group), corr_only = false.
+        #   ghost = { qp_map ("lqsgw" | "static"), n_fit (4), fit_order (2), lattice_pi (u_mode == "edmft"),
+        #             mixing (0.5: F <- F + mixing (F_map - F) from the second ghost cycle on),
+        #             fold_cut (off; E in eV: the poles |eps| > E of the causal fit of Sigma_imp are folded into a
+        #             static weight A(k) = 1 + P^dag a P, and the lattice step (Pi, W, Sigma_c, HF, DC, QP map) and
+        #             the W of the Weiss field use the unit-weight G_F = A^1/2 G_M A^1/2; the bath keeps Sigma_imp),
+        #             fold_npole (200), fold_pole_wmax (IR w_max),
+        #             ladder (off; static-rung ladder = static BSE vertex in the lattice polarization, in a band
+        #             window that may exceed the correlated subspace: { store = "<refresh>.pol_sc.h5", points =
+        #             "<refresh>.secpts.h5", ref = "<refresh>.mbpt.h5" (G_M or G_F in embed/iter1), dc = "local" |
+        #             "none", dc_pairs = "all" | "density", gw = { pol_vertex_* keys of the refresh [gw] run } };
+        #             the stored vertex polarization of a one-shot [gw] ladder run is injected in the lattice GW step
+        #             and in every W_loc downfold, Pi_DC gains the local ladder of G_ref,loc; see ghost_ref.
+        #             mode = "refresh" (default "inject"): store, points and dc_file are OUTPUTS -- the first lattice
+        #             GW step builds the store with the rung W(0) of its own EDMFT-corrected polarization and the
+        #             matching local-ladder double counting, then the run stops; inject them afterwards with
+        #             { store, points, dc_file, gw } (dc_file instead of ref)),
+        #             imp_pi_neutral (false; the Pi_imp of every lattice polarization at fixed total shell charge,
+        #             which removes its q -> 0 monopole; see ghost_ref),
+        #             imp_pi_neutral_weiss ("neutral" | "full", no default, required with imp_pi_neutral outside
+        #             ladder mode = "refresh": the Pi of the Weiss field U = [W_emb^-1 + Pi]^-1) }
+        reference = lq.get('reference', 'qp')
+        #   "comdmft": LQSGW+DMFT of Choi et al. (npj QM 1, 16001 (2016); ComDMFT, CPC 2019), built once on G_qp:
+        #   Sigma_DC = HF[G_qp,loc] - G_qp,loc (W~ - V) with W~ = U [I - P~ U]^-1, P~ the local bubble of G_qp,loc (the
+        #   impurity U, not the lattice W), linearized into H_nl(k) (ghost.qp_map, default "undo" = Z_DC^-1/2 form);
+        #   the bath is H_nl + P^dag Sigma_imp P with no DC term. Needs corr_only = false.
+        if reference not in {'qp', 'mott', 'ghost', 'comdmft'}:
+            raise ValueError(f"'lqsgw.reference' must be \"qp\", \"mott\", \"ghost\" or \"comdmft\" (got {reference!r}).")
+        ghost = dict(lq.get('ghost', {}))
+        if ghost and reference not in {'ghost', 'comdmft'}:
+            raise ValueError("'lqsgw.ghost' needs lqsgw.reference = \"ghost\" or \"comdmft\".")
+        if reference == 'comdmft':
+            unknown = set(ghost) - {'qp_map', 'n_fit', 'fit_order'}
+            if unknown:
+                raise ValueError(f"'lqsgw.ghost' (comdmft): unknown keys {sorted(unknown)}.")
+            ghost.setdefault('qp_map', 'undo')
+            ghost.setdefault('n_fit', 4)
+            ghost.setdefault('fit_order', 2)
+            if ghost['qp_map'] not in {'undo', 'static'}:
+                raise ValueError(f"'lqsgw.ghost.qp_map' (comdmft) must be \"undo\" or \"static\" (got {ghost['qp_map']!r}).")
+            if dc_g != 'qp' or dc_dynamic != 'gw' or dc_w != 'lattice' or u_mode != 'fixed':
+                raise ValueError("'lqsgw.reference' = \"comdmft\" fixes the double counting itself and needs u_mode = "
+                                 "\"fixed\": leave dc_g, dc_dynamic, dc_w at their defaults.")
+            if dc_dd:
+                raise ValueError("'lqsgw.dc_dd' is not implemented for lqsgw.reference = \"comdmft\".")
+        if reference == 'ghost':
+            unknown = set(ghost) - {'qp_map', 'n_fit', 'fit_order', 'lattice_pi', 'mixing',
+                                    'fold_cut', 'fold_npole', 'fold_pole_wmax', 'ladder', 'imp_pi_neutral',
+                                    'imp_pi_neutral_weiss'}
+            if unknown:
+                raise ValueError(f"'lqsgw.ghost': unknown keys {sorted(unknown)}.")
+            if ghost.get('fold_cut') is not None and not float(ghost['fold_cut']) > 0.0:
+                raise ValueError(f"'lqsgw.ghost.fold_cut' must be a positive energy in eV (got {ghost['fold_cut']}).")
+            if ghost.get('fold_cut') is None and ({'fold_npole', 'fold_pole_wmax'} & set(ghost)):
+                raise ValueError("'lqsgw.ghost.fold_npole' / 'fold_pole_wmax' need 'fold_cut'.")
+            ghost.setdefault('mixing', 0.5)
+            if not 0.0 < float(ghost['mixing']) <= 1.0:
+                raise ValueError(f"'lqsgw.ghost.mixing' must be in (0, 1] (got {ghost['mixing']}).")
+            ghost.setdefault('qp_map', 'lqsgw')
+            ghost.setdefault('n_fit', 4)
+            ghost.setdefault('fit_order', 2)
+            ghost.setdefault('lattice_pi', u_mode == 'edmft')
+            if ghost.get('ladder') is not None:
+                from coqui.dmft.ghost_ref import check_ladder_opts
+                ghost['ladder'] = check_ladder_opts(ghost['ladder'])
+                if not ghost['lattice_pi'] or u_mode != 'edmft':
+                    raise ValueError("'lqsgw.ghost.ladder' needs u_mode = \"edmft\" with ghost.lattice_pi: the ladder "
+                                     "and its double counting enter through the EDMFT polarization embedding.")
+                if not screen_type.startswith('gw_edmft'):
+                    raise ValueError(f"'lqsgw.ghost.ladder' needs a gw_edmft screen_type (got {screen_type!r}).")
+            if ghost['qp_map'] not in {'lqsgw', 'static'}:
+                raise ValueError(f"'lqsgw.ghost.qp_map' must be \"lqsgw\" or \"static\" (got {ghost['qp_map']!r}).")
+            if int(ghost['n_fit']) < 2 or not 1 <= int(ghost['fit_order']) < int(ghost['n_fit']):
+                raise ValueError(f"'lqsgw.ghost': need n_fit >= 2 and 1 <= fit_order < n_fit (got {ghost}).")
+            if ghost['lattice_pi'] and u_mode != 'edmft':
+                raise ValueError("'lqsgw.ghost.lattice_pi' = true needs u_mode = \"edmft\" (the impurity Pi).")
+            if dc_g != 'qp' or dc_dynamic != 'gw' or dc_w != 'lattice' or u_greens != 'qp':
+                raise ValueError("'lqsgw.reference' = \"ghost\" fixes the double counting itself (static HF on G_M,loc, "
+                                 "dynamic part removed in the lattice): leave dc_g, dc_dynamic, dc_w, u_greens at "
+                                 "their defaults.")
+        mott = dict(lq.get('mott', {}))
+        if mott and reference != 'mott':
+            raise ValueError("'lqsgw.mott' needs lqsgw.reference = \"mott\".")
+        if reference == 'mott':
+            unknown = set(mott) - {'mixing', 'first_mixing', 'npole', 'pole_wmax', 'offdiag_tol', 'lattice_pi',
+                                     'n_update'}
+            if unknown:
+                raise ValueError(f"'lqsgw.mott': unknown keys {sorted(unknown)}.")
+            if bath != 'full':
+                raise ValueError("'lqsgw.reference' = \"mott\" needs bath = \"full\": the lattice is the GW step on "
+                                 "G_M, whose local part the double counting removes.")
+            if dc_g != 'qp' or u_greens != 'qp':
+                raise ValueError("'lqsgw.reference' = \"mott\" evaluates the double counting and U on the reference "
+                                 "G itself: leave dc_g and u_greens at their default \"qp\".")
+            for k in ('mixing', 'first_mixing'):
+                if k in mott and not 0.0 < float(mott[k]) <= 1.0:
+                    raise ValueError(f"'lqsgw.mott.{k}' must be in (0, 1] (got {mott[k]}).")
+            mott.setdefault('lattice_pi', u_mode == 'edmft')
+            if int(mott.get('n_update', 1)) < 1:
+                raise ValueError(f"'lqsgw.mott.n_update' must be >= 1 (got {mott['n_update']}).")
+            if mott['lattice_pi'] and u_mode != 'edmft':
+                raise ValueError("'lqsgw.mott.lattice_pi' = true needs u_mode = \"edmft\" (the impurity Pi).")
+        gw_edmft_params['lqsgw'] = {'run_lattice': lq.get('run_lattice', True), 'bath': bath,
+                                    'lattice': lattice, 'full_g': full_g, 'u': u, 'u_scale': u_scale,
+                                    'u_greens': u_greens, 'u_mode': u_mode, 'dc_g': dc_g,
+                                    'dc_dynamic': dc_dynamic, 'dc_shift': dc_shift, 'dc_w': dc_w, 'dc_dd': dc_dd,
+                                    'reference': reference, 'mott': mott, 'ghost': ghost}
     elif 'lqsgw' in gw_edmft_group:
         raise ValueError("The 'lqsgw' section requires lattice_solver=\"lqsgw\".")
 
@@ -221,8 +492,15 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
         'outdir': outdir, 'prefix': prefix, 
         'corr_only': gw_edmft_group.pop('corr_only', True),
         # disable iterative solver for the embedding step. The iterative solve happens somewhere else. 
-        'iter_alg': {'enable': False} 
+        'iter_alg': {'enable': False},
+        **hold_keys
     }
+    if gw_edmft_params.get('lqsgw', {}).get('reference') in ('ghost', 'comdmft') and gw_edmft_params['dmft_embed']['corr_only']:
+        raise ValueError("'lqsgw.reference' = \"ghost\": the bath lattice is H_x(k) + P^dag (Sigma_imp - Sigma_DC,inf) P, "
+                         "whose static terms must be embedded: set corr_only = false in [gw_edmft].")
+    if gw_edmft_params.get('lqsgw', {}).get('dc_shift', 0.0) != 0.0 and gw_edmft_params['dmft_embed']['corr_only']:
+        raise ValueError("'lqsgw.dc_shift' acts on the static DC, which corr_only = true does not embed: "
+                         "set corr_only = false in [gw_edmft].")
 
     # Convert 'edmft' section to 'impurity' (with nested 'impurity' -> 'solver')
     if 'edmft' not in gw_edmft_group:

@@ -1926,7 +1926,14 @@ namespace solvers {
     // With a bosonic projector attached, the SAME ladder is also downfolded to the
     // impurity's local product basis -- the bosonic P_dc gains P^lad_loc. Nothing here
     // feeds back into the lattice P above; the local object is a DC ingredient only.
-    if (mb_state.proj_boson.has_value()) {
+    // pol_vertex_sc (store mode): the injected object is the stored sublattice polarization; Pl is empty and the
+    // full-mesh pair-space kernel of the orbital-leg variant is exactly what the sublattice path avoids. The local
+    // objects are not built -- the ladder part of the bosonic DC has to come from the caller (pi_lad_dc cannot be
+    // served from this update).
+    if (mb_state.proj_boson.has_value() and from_store) {
+      app_log(1, "  [vertex self-consistency] bosonic projector present: P^lad_loc is NOT accumulated from the stored "
+                 "vertex polarization (the ladder double counting is the caller's).");
+    } else if (mb_state.proj_boson.has_value()) {
       accumulate_pi_lad_loc(mb_state, thc, Pl, tmap);
       // ... and the DC-READY object next to it (the diagnostic above stays as-is).
       // COST NOTE: this re-runs the pair-space kernel with the E legs -- the K blocks are
@@ -3473,10 +3480,28 @@ namespace solvers {
     // inactive vertex, so the two never act in the same run.
     const bool pol_readout = (_vertex != nullptr and _vertex->pol_vertex_active()
                               and not _vertex->active());
+    // vertex_debug: rung_pi_corrected -- the EXCEPTION to "the kernel must see the pure RPA Pi". The static rung W-bar_0
+    // of the pol-vertex ladder is then built from the EDMFT-CORRECTED polarization Pi_RPA + B^dag (Pi_imp - Pi_dc) B,
+    // i.e. it is the i.nu = 0 W of the gw_edmft lattice step itself. Meant for lattice propagators that carry a dynamic
+    // local self-energy (the ghost-QSGW G_M / G_F): their bare bubble does not vanish at q -> 0 (no Ward identity
+    // without the local vertex), so the RPA W(0) is short-ranged, metal-like, although the corrected dielectric function
+    // is that of an insulator. Host memory, a gw_edmft screen_type and local polarizabilities are required (checked,
+    // never downgraded to the RPA rung).
+    const bool rung_corr = pol_readout and methods::vertex_debug::number("rung_pi_corrected", 0.0) != 0.0;   // vertex_debug: rung_pi_corrected
+    if (rung_corr) {
+      utils::check(MEM == HOST_MEMORY, "scr_coulomb_t::eval_Pi_qdep: vertex_debug rung_pi_corrected is host-only.");
+      utils::check(_screen_type.find("edmft") != std::string::npos and _screen_type.find("gw_edmft_rpa") == std::string::npos
+                   and _screen_type.find("crpa") == std::string::npos,
+                   "scr_coulomb_t::eval_Pi_qdep: vertex_debug rung_pi_corrected needs screen_type = \"gw_edmft\" (got \"{}\"): "
+                   "the rung is the W of the EDMFT-corrected polarization.", _screen_type);
+      utils::check(mb_state.sPi_imp_wabcd.has_value() and mb_state.sPi_dc_wabcd.has_value(),
+                   "scr_coulomb_t::eval_Pi_qdep: vertex_debug rung_pi_corrected is set but no local polarizabilities "
+                   "(Pi_imp, Pi_dc) are present: the corrected rung would silently be the RPA one.");
+    }
     auto build_pol_ladder_kernel = [&](auto &dPi_rpa) {
       if (not pol_readout) return;
       ensure_pol_vertex(thc);
-      _pol_vtx->build_w0(mb_state, thc, dPi_rpa);   // build_w0 only READS dPi
+      if (not rung_corr) _pol_vtx->build_w0(mb_state, thc, dPi_rpa);   // build_w0 only READS dPi
       _pol_pi0_qPQ = gather_nu0_row(dPi_rpa);       // the readout's RPA baseline
       // Sigma vertex, pol_vertex_sigma_bub = "full": the vertex's Pi_0 = THIS RPA Pi folded to the frozen frame
       if (_vertex->sigma_lff_enabled() and _vertex->sigma_lff_bub() == "full") fold_rpa_pi_secondary(dPi_rpa, thc);
@@ -3690,6 +3715,12 @@ namespace solvers {
                                                      dPi_tqPQ.grid(), dPi_tqPQ.block_size());
           dPi_tqPQ.local() += dPi_tqPQ_correction.local();
           thc.mpi()->comm.barrier();
+          if (rung_corr) {
+            // the corrected point: Pi_RPA + B^dag (Pi_imp - Pi_dc) B, before the vertex polarization is injected
+            _pol_vtx->build_w0(mb_state, thc, dPi_tqPQ);
+            app_log(1, "  [vertex] rung_pi_corrected: the static rung W-bar_0 of the pol-vertex ladder is built from the "
+                       "EDMFT-CORRECTED polarization (the \"epsilon_inf(RPA, W0)\" line above is that of the corrected Pi).");
+          }
         }
       }
     } else {

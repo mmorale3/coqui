@@ -241,6 +241,13 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                            bosonic Weiss field ``U_weiss`` fitting.
                          - ``nbath_per_orbital_impurity`` (int, default ``-1``): bath orbitals for
                            impurity ``Pi_iw`` / ``W_iw`` fitting.
+                         - ``sigma_causal_fit`` (bool, default ``False``): replace the diagonal of the
+                           impurity self-energy's dynamic part by a non-negative pole fit inside the
+                           IR window, before mixing and embedding. Monte Carlo noise otherwise leaves
+                           Sigma_imp with pole weights of both signs on the IR mesh, and the next
+                           Weiss field's h0/Delta extraction can fail (bath_fit.py,
+                           ``fit_impurity_results_fermion``). ``sigma_npole`` (default 200) and
+                           ``sigma_pole_wmax`` (default the IR w_max) set the pole grid.
                          - ``n_exclude_low_freq_wloc`` / ``n_exclude_low_freq_u_weiss`` /
                            ``n_exclude_low_freq_impurity`` (int, default ``0`` = no exclusion):
                            number of lowest-frequency Matsubara shells to drop from that
@@ -380,6 +387,11 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
     impurity_params['solver'] = _normalize_solver_params_list(
         impurity_params['solver'], coqui_mpi.comm_size()
     )
+    # one solver block per impurity (e.g. the two Cu of an antiferromagnetic cell): the loop indexes the list
+    n_imp = getattr(embedding, 'n_impurities', None)
+    if n_imp is not None and len(impurity_params['solver']) != n_imp:
+        raise ValueError(f"run_gw_edmft: the embedding has {n_imp} impurities but {len(impurity_params['solver'])} "
+                         f"[[gw_edmft.edmft.impurity]] block(s) were given: give one block per impurity, in order.")
 
     coqui_chkpt_h5 = embed_params['outdir']+"/"+embed_params['prefix']+".mbpt.h5"
     solver_chkpt_h5 = impurity_params.pop('chkpt_h5', coqui_chkpt_h5)
@@ -405,6 +417,42 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
         if inner_loop_alg != 1:
             raise ValueError("lattice_solver=\"lqsgw\" supports inner_loop_alg=1 only.")
         qp_backbone = _lqsgw_lattice_stage(h_int, proj_info, dmft_state, lqsgw_params, coqui_chkpt_h5)
+        if qp_backbone['reference'] == 'mott':
+            from coqui.dmft.mott_ref import MottReference
+            qp_backbone['mott_ref'] = MottReference(
+                coqui_chkpt_h5=coqui_chkpt_h5, solver_chkpt_h5=solver_chkpt_h5, qp_iter=qp_backbone['qp_iter'],
+                opts=qp_backbone['mott'], dmft_state=dmft_state, embed_params=embed_params, gloc_params=gloc_params)
+            qp_backbone['mott_ref'].load()
+        elif qp_backbone['reference'] == 'comdmft':
+            from coqui.dmft.ghost_ref import comdmft_lattice
+            g = qp_backbone['ghost']
+            comdmft_lattice(mf=mf, h_int=h_int, proj_info=proj_info, dmft_state=dmft_state, qp_backbone=qp_backbone,
+                            coqui_chkpt_h5=coqui_chkpt_h5, embed_params=embed_params, gloc_params=gloc_params,
+                            wloc_params=wloc_params, qp_map=g.get('qp_map', 'undo'), n_fit=int(g.get('n_fit', 4)),
+                            fit_order=int(g.get('fit_order', 2)))
+            # rebuild the bath on H_nl with the warm-start Sigma_imp and no DC (the main embed group holds the old one)
+            for i, Res in enumerate(dmft_state.solver_results):
+                if Res.get('Sigma_iw_data') is None:
+                    raise RuntimeError(f"lqsgw.reference = \"comdmft\": impurity {i} has no solution yet; warm-start "
+                                       f"from a Stage 1a run.")
+                Res['Sigma_iw_dc_data'] = [np.zeros_like(np.asarray(b)) for b in Res['Sigma_iw_dc_data']]
+                Res['Sigma_infty_dc'] = [np.zeros_like(np.asarray(b)) for b in Res['Sigma_infty_dc']]
+            dmft_state.embed_impurity_results()
+            coqui.dmft_embed(mf, embed_params, projector_info=proj_info,
+                             local_hf_potentials=dmft_state.local_sigma_infty,
+                             local_sigma_dynamic=dmft_state.local_sigma_w)
+        elif qp_backbone['reference'] == 'ghost':
+            from coqui.dmft.ghost_ref import GhostQSGW
+            qp_backbone['af_pair'] = bool(iterative_params.get('af_pair', False))
+            qp_backbone['ghost_ref'] = GhostQSGW(
+                coqui_chkpt_h5=coqui_chkpt_h5, solver_chkpt_h5=solver_chkpt_h5, qp_iter=qp_backbone['qp_iter'],
+                full_iter=qp_backbone['full_iter'], opts=qp_backbone['ghost'], dmft_state=dmft_state,
+                embed_params=embed_params, gloc_params=gloc_params, wloc_params=wloc_params,
+                imp_mixing=iterative_params.get('mixing', 0.7))
+            if qp_backbone['ghost_ref'].ladder is not None:
+                # ghost.ladder: the stored static-ladder vertex polarization is also injected in the W of the Weiss
+                # field (every downfold_coulomb of the inner loop)
+                wloc_params.update(qp_backbone['ghost_ref'].ladder_keys)
         coqui_mpi.barrier()
 
     if lattice_solver == "qpgw" and not option2:
@@ -439,6 +487,20 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                              f"H_eff is FROZEN (outer_loop = \"option1\").\n"
                              f"  --> skipping the per-cycle lattice update; "
                              f"the qpGW+BSE stage ran once before the outer loop.\n")
+        elif lattice_solver == "lqsgw" and qp_backbone['reference'] == 'ghost':
+            coqui.app_log(1, f"[GW+EDMFT cycle {iteration+1}/{niter}] ghost-QSGW reference: lattice re-derived from GW "
+                             f"on the embedded G (coqui.dmft.ghost_ref)\n")
+            local_pi = dmft_state.local_pi_w if qp_backbone['ghost'].get('lattice_pi', False) else None
+            qp_backbone['ghost_ref'].cycle_step(mf, h_int, proj_info, qp_backbone, local_pi)
+            coqui_mpi.barrier()
+            if qp_backbone['ghost_ref'].refresh_done:
+                coqui.app_log(1, "ghost.ladder mode = \"refresh\": the static-ladder store and its double counting are "
+                                 "written; stopping before the impurity step (run the cycles with mode = \"inject\").\n")
+                return
+        elif lattice_solver == "lqsgw" and qp_backbone['reference'] == 'mott':
+            _mott_reference_cycle(mf, h_int, proj_info, dmft_state, qp_backbone, coqui_chkpt_h5, gloc_params,
+                                  iteration + 1)
+            coqui_mpi.barrier()
         elif lattice_solver == "lqsgw":
             coqui.app_log(1, f"[GW+EDMFT cycle {iteration+1}/{niter}] lattice_solver = \"lqsgw\" (Stage 1a): "
                              f"the LQSGW lattice (scf/iter{qp_backbone['qp_iter']}), its full G "
@@ -479,6 +541,22 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                         gf_for_wloc_iteration = ar[f"scf/iter{mbpt_final_iter}/input_iter"]
             wloc_params["greens_func_source"] = gf_for_wloc_source
             wloc_params["greens_func_iteration"] = gf_for_wloc_iteration
+            wloc_params["prefix"] = embed_params['prefix']
+            if lattice_solver == "lqsgw" and qp_backbone['reference'] == 'ghost':
+                # ghost reference: W_loc (EDMFT U) from the current bath lattice G (main embed)
+                with HDFArchive(coqui_chkpt_h5, 'r') as ar:
+                    wloc_params.update({'greens_func_source': 'embed',
+                                        'greens_func_iteration': ar['embed/final_iter']})
+                if qp_backbone.get('ghost_w') is not None:
+                    # ghost.fold_cut: W of the pole-folded G_F of the bath lattice (coqui.dmft.ghost_ref)
+                    gw_src = qp_backbone['ghost_w']
+                    wloc_params.update({'prefix': gw_src['prefix'], 'greens_func_source': gw_src['source'],
+                                        'greens_func_iteration': gw_src['iteration']})
+            if lattice_solver == "lqsgw" and qp_backbone.get('ref') is not None:
+                # Mott reference: W_loc of the double counting (and W_emb of the EDMFT U) is the RPA W of G_M
+                ref = qp_backbone['ref']
+                wloc_params.update({'prefix': ref['prefix'], 'greens_func_source': ref['source'],
+                                    'greens_func_iteration': ref['iteration']})
             coqui_mpi.barrier()
 
             # inner EDMFT loop
@@ -487,6 +565,8 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                 edmft_impl = edmft_alg[inner_loop_alg]
             except KeyError:
                 raise ValueError(f"Unknown inner_loop_alg={inner_loop_alg!r} (expected 1, or 2)")
+            if iterative_params.get('af_pair', False) and inner_loop_alg != 1:
+                raise NotImplementedError("iter_alg.af_pair is implemented for inner_loop_alg = 1 only.")
         
             edmft_impl(
                 mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5,
@@ -662,19 +742,309 @@ def _lqsgw_lattice_stage(h_int, proj_info, dmft_state, lqsgw_params, coqui_chkpt
             raise RuntimeError("lattice_solver=\"lqsgw\": the one-shot Dyson step did not write scf/iter{}.".format(qp_iter + 1))
     coqui.app_log(1, f"  full lattice G, h_HF, Sigma_c^lat    = scf/iter{qp_iter+1}")
 
+    # The bath. "full" (the plan): dmft_embed's Dyson step uses F = h_HF[gamma_qp] and Sigma = Sigma_c^lat(iw) of
+    # scf/iterN+1. "qp" (LQSGW+DMFT form): scf/iterN+1 is rewritten with F = H_qp (Heff_skij of scf/iterN) and
+    # Sigma = 0, so the bath is G_qp^-1 - P^dag (Sigma_imp - Sigma_DC) P and Sigma_imp = Sigma_DC returns G_qp.
+    # The rewrite is marked in the group, so a restart cannot mix the two.
+    bath = lqsgw_params.get('bath', 'full')
+    if coqui_mpi.root():
+        with HDFArchive(coqui_chkpt_h5, 'a') as ar:
+            grp = ar['scf'][f'iter{qp_iter+1}']
+            marked = 'qp_bath' in grp.keys() and bool(grp['qp_bath'])
+            if bath == 'full' and marked:
+                raise RuntimeError(f"lattice_solver=\"lqsgw\": scf/iter{qp_iter+1} was rewritten for bath = \"qp\"; "
+                                   f"it cannot serve bath = \"full\".")
+            if bath == 'qp' and not marked:
+                # Dyson solves X = (iw + mu) S - H0 - F - Sigma (simple_dyson.cpp) and Heff_skij includes H0
+                # (chkpt_utils.cpp read_scf: F = Heff - H0), so the QP lattice is F = Heff - H0.
+                heff = np.asarray(ar['scf'][f'iter{qp_iter}']['Heff_skij'], dtype=complex)
+                h0 = np.asarray(ar['system']['H0_skij'], dtype=complex)
+                sig_shape = np.asarray(grp['Sigma_tskij']).shape
+                f_shape = np.asarray(grp['F_skij']).shape
+                if heff.shape != f_shape or h0.shape != f_shape:
+                    raise RuntimeError(f"lattice_solver=\"lqsgw\": Heff_skij {heff.shape}, H0_skij {h0.shape} and "
+                                       f"F_skij {f_shape} differ.")
+                del grp['F_skij']
+                del grp['Sigma_tskij']
+                grp['F_skij'] = heff - h0
+                grp['Sigma_tskij'] = np.zeros(sig_shape, dtype=complex)
+                grp['qp_bath'] = True
+    coqui_mpi.barrier()
+    coqui.app_log(1, f"  bath                                 = {bath}"
+                     + (" (F = H_qp, Sigma = 0 in scf/iter{}: identity returns G_qp)".format(qp_iter + 1)
+                        if bath == 'qp' else " (F = h_HF, Sigma = Sigma_c^lat(iw))"))
+
+    import triqs.utility.mpi as triqs_mpi
+    reference = lqsgw_params.get('reference', 'qp')
+    marked_mott = None
+    if coqui_mpi.root():
+        with HDFArchive(coqui_chkpt_h5, 'r') as ar:
+            marked_mott = 'mott_ref_cycle' in ar['scf'][f'iter{qp_iter+1}'].keys()
+    marked_mott = triqs_mpi.bcast(marked_mott)
+    marked_ghost = None
+    if coqui_mpi.root():
+        with HDFArchive(coqui_chkpt_h5, 'r') as ar:
+            marked_ghost = 'ghost_cycle' in ar['scf'][f'iter{qp_iter+1}'].keys()
+    marked_ghost = triqs_mpi.bcast(marked_ghost)
+    if reference != 'ghost' and marked_ghost:
+        raise RuntimeError(f"lattice_solver=\"lqsgw\": scf/iter{qp_iter+1} holds a ghost-QSGW lattice (lqsgw.reference = "
+                           f"\"ghost\"); it cannot serve reference = \"{reference}\".")
+    marked_com = None
+    if coqui_mpi.root():
+        with HDFArchive(coqui_chkpt_h5, 'r') as ar:
+            marked_com = 'comdmft_lattice' in ar['scf'][f'iter{qp_iter+1}'].keys()
+    marked_com = triqs_mpi.bcast(marked_com)
+    if reference != 'comdmft' and marked_com:
+        raise RuntimeError(f"lattice_solver=\"lqsgw\": scf/iter{qp_iter+1} holds a ComDMFT lattice; it cannot serve "
+                           f"reference = \"{reference}\".")
+    if reference == 'comdmft' and (marked_mott or marked_ghost):
+        raise RuntimeError(f"lattice_solver=\"lqsgw\": scf/iter{qp_iter+1} holds a Mott/ghost lattice.")
+    if reference == 'ghost' and marked_mott:
+        raise RuntimeError(f"lattice_solver=\"lqsgw\": scf/iter{qp_iter+1} holds a Mott-reference lattice.")
+    if reference == 'qp' and marked_mott:
+        raise RuntimeError(f"lattice_solver=\"lqsgw\": scf/iter{qp_iter+1} holds the lattice of a Mott-reference run "
+                           f"(lqsgw.reference = \"mott\"); it cannot serve reference = \"qp\".")
     u_params = dict(lqsgw_params['u'])
-    u_params['greens_func_source'] = "scf"
-    u_params['greens_func_iteration'] = qp_iter
-    coqui.app_log(1, f"  Stage-1 U                            = {u_params['screen_type']} on G_qp, "
+    u_greens = lqsgw_params.get('u_greens', 'qp')
+    u_scale = lqsgw_params.get('u_scale', 1.0)
+    u_mode = lqsgw_params.get('u_mode', 'fixed')
+    dc_g = lqsgw_params.get('dc_g', 'qp')
+    base = {'qp_iter': qp_iter, 'full_iter': qp_iter + 1, 'bath': bath, 'u_mode': u_mode, 'dc_g': dc_g,
+            'dc_dynamic': lqsgw_params.get('dc_dynamic', 'gw'), 'reference': reference, 'mott': dict(lqsgw_params.get('mott', {})),
+            'full_g': dict(lqsgw_params['full_g']), 'u_params': dict(u_params), 'u_scale': u_scale,
+            'dc_shift': float(lqsgw_params.get('dc_shift', 0.0)), 'dc_w': lqsgw_params.get('dc_w', 'lattice'),
+            'dc_dd': bool(lqsgw_params.get('dc_dd', False)),
+            'ghost': dict(lqsgw_params.get('ghost', {}))}
+    if base['dc_dd']:
+        coqui.app_log(1, "  dynamic GW double counting           = density-density elements of W_loc only "
+                         "(lqsgw.dc_dd): Sigma_DC,ij = -G_ij W[i,i,j,j], the diagrams of a density-density solver\n")
+    if base['dc_w'] == 'imp':
+        coqui.app_log(1, "  double counting W                    = W_imp = U [I - Pi_imp U]^-1 of each solve "
+                         "(lqsgw.dc_w = imp; the lattice W_loc in the first iteration only if Pi_imp is missing)\n")
+    if base['dc_shift'] != 0.0:
+        coqui.app_log(1, f"  static DC shift                      = {base['dc_shift']:+.4f} eV on every impurity orbital "
+                         f"(lqsgw.dc_shift; positive lowers the correlated levels)  [diagnostic]\n")
+    if reference == 'mott':
+        coqui.app_log(1, "  reference propagator                 = Mott reference G_M = [iw + mu_M - H_qp - "
+                         "P^dag Sigma_M(iw) P]^-1, Sigma_M updated every cycle (coqui.dmft.mott_ref): lattice, "
+                         f"U ({u_mode}) and double counting are evaluated on G_M\n")
+        coqui_mpi.barrier()
+        base['u_weiss_iw'] = None
+        return base
+    if u_greens == 'embed':
+        with HDFArchive(coqui_chkpt_h5, 'r') as ar:
+            if 'embed' not in ar.keys():
+                raise RuntimeError("lattice_solver=\"lqsgw\": lqsgw.u_greens = \"embed\" needs an embed group in "
+                                   f"{coqui_chkpt_h5} (restart from a Stage 1a run).")
+            u_iter = ar['embed/final_iter']
+        u_params['greens_func_source'] = "embed"
+        u_params['greens_func_iteration'] = u_iter
+    else:
+        u_params['greens_func_source'] = "scf"
+        u_params['greens_func_iteration'] = qp_iter
+    coqui.app_log(1, f"  Stage-1 U                            = {u_params['screen_type']} on "
+                     f"{'G_qp' if u_greens == 'qp' else 'the embedded G, embed/iter{}'.format(u_params['greens_func_iteration'])}, "
                      f"div_treatment {u_params['div_treatment']}"
                      + (f", QP bands [{u_params['crpa_qp_band_first']}, {u_params['crpa_qp_band_last']}]"
-                        if 'crpa_qp_band_first' in u_params else ", active states by projector weight") + "\n")
+                        if 'crpa_qp_band_first' in u_params else
+                        f", active states by weight in {u_params['crpa_qp_active_wannier']}"
+                        if 'crpa_qp_active_wannier' in u_params else ", active states by projector weight") + "\n")
+    u_weiss_iw = _lqsgw_u_weiss(h_int, u_params, proj_info, dmft_state, u_scale)
+    coqui.app_log(1, f"  U mode                               = {u_mode}"
+                     + (" (U = [W_emb^-1 + Pi_imp]^-1 once Pi_imp exists)" if u_mode == 'edmft' else "") + "\n")
+    coqui.app_log(1, f"  double counting on                   = {'G_qp,loc' if dc_g == 'qp' else 'the bath G_loc'}"
+                     + (" (static part; dynamic part = local projection of the lattice Sigma_c)"
+                        if base['dc_dynamic'] == 'lattice' else "") + "\n")
+    coqui_mpi.barrier()
+    base['u_weiss_iw'] = u_weiss_iw
+    return base
+
+
+def _lattice_sigma_loc(mf, coqui_mpi, gloc_params, proj_info, dmft_state, lattice_iter):
+    """
+    Local projection sum_k P_k Sigma_c,k(tau) P_k^dag of the bath lattice's correlation self-energy (main
+    scf/iter{lattice_iter}), in the impurity blocks: list per impurity of per-spin (nt, n, n) arrays, the layout of
+    ``dmft_state.embedding['1e'].extract``. Used by ``lqsgw.dc_dynamic = "lattice"``.
+
+    The downfold is linear, so it reuses CoQui's local-G downfold: Sigma_tskij is written as G_tskij of a scratch
+    checkpoint <prefix>_sigloc.mbpt.h5 (system, mean_field and IAFT groups copied), and that file is projected.
+    """
+    import os
+    import h5py
+    outdir, prefix = gloc_params['outdir'], gloc_params['prefix']
+    src = os.path.join(outdir, prefix + '.mbpt.h5')
+    tmp_prefix = prefix + '_sigloc'
+    dst = os.path.join(outdir, tmp_prefix + '.mbpt.h5')
+    if coqui_mpi.root():
+        with h5py.File(src, 'r') as fs, h5py.File(dst, 'w') as fd:
+            for k in ('system', 'mean_field', 'imaginary_fourier_transform', 'run_parameters'):
+                if k in fs:
+                    fs.copy(k, fd)
+            gi = fd.create_group('scf/iter1')
+            fs.copy(f'scf/iter{lattice_iter}/Sigma_tskij', gi, name='G_tskij')
+            fs.copy(f'scf/iter{lattice_iter}/mu', gi, name='mu')
+            fd['scf/final_iter'] = np.int64(1)
+    coqui_mpi.barrier()
+    p = dict(gloc_params, prefix=tmp_prefix, greens_func_source='scf', greens_func_iteration=1)
+    S_t = coqui.downfold_local_gf(mf, p, projector_info=proj_info)
+    S_t = [S_t[:, s] for s in range(S_t.shape[1])]
+    if mf.nspin() == 1:
+        S_t = [S_t[0], S_t[0].copy()]
+    coqui.app_log(1, f"qpGW+EDMFT: dynamic double counting = local projection of the lattice Sigma_c "
+                     f"(scf/iter{lattice_iter}; lqsgw.dc_dynamic = lattice)\n")
+    return dmft_state.embedding['1e'].extract(S_t)
+
+
+def _lqsgw_u_weiss(h_int, u_params, proj_info, dmft_state, u_scale=1.0):
+    """Constrained-RPA U(i nu) - V per impurity (product basis, impurity bosonic mesh), optionally screening-scaled."""
     Vloc_u, Uloc_t = coqui.downfold_coulomb(h_int, u_params, projector_info=proj_info)
     Uloc_C = dmft_state.embedding['2e'].extract([Uloc_t])
     u_weiss_iw = [dmft_state.iaft.tau_to_w_phsym(coqui_dmft.chemistry_to_product_basis(U_t[0]), stats='b')
                   for U_t in Uloc_C]
+    if u_scale != 1.0:
+        # u_weiss = U - V, so this is U = V + u_scale (U_crpa - V): screening scaled, bare V untouched
+        u_weiss_iw = [u_scale * u for u in u_weiss_iw]
+        coqui.app_log(1, f"  U screening scaled                   : U = V + {u_scale} (U_crpa - V)  [diagnostic]\n")
+    return u_weiss_iw
+
+
+def _impurity_w_tau(coqui_mpi, Input, Res, iaft, imp_index):
+    """
+    W_imp(tau) - V (product basis, (nt_half, n, n, n, n)) from this solve: W_imp = U [I - Pi_imp U]^-1 with U the
+    impurity's bosonic Weiss field (Vloc + u_weiss_iw) and Pi_imp the (causally fitted) impurity polarization, the
+    convention of compute_weiss_boson_w (U = W [I + Pi W]^-1). Used by lqsgw.dc_w = "imp".
+    """
+    # W_imp = U - U chi U is taken from the solver's own W_iw_data (ctseg_utils.post_process_pi_w: the exact impurity
+    # screened interaction from the measured <nn> correlator chi, static h_int part removed), NOT re-derived as
+    # U [I - Pi U]^-1: Pi_imp = chi [U chi - I]^-1 is ill-conditioned wherever U chi ~ 1 (La2CuO4 x2-y2: cond 1.9e3,
+    # W_imp(0) = -0.8 eV from the re-inversion), while U - U chi U needs no inversion. ctseg's chi is density-density,
+    # so (U chi U)_{ij,kl} vanishes unless ij and kl are density pairs (for the density-density h_int ctseg accepts):
+    # the [a,a,b,b] elements of W_imp are V + W_iw_data, every other element of W_imp equals U.
+    V = np.asarray(Input['Vloc'])
+    n = V.shape[0]
+    U = np.asarray(Input['u_weiss_iw']) + V[None]
+    if Res.get('W_iw_data') is None:
+        raise RuntimeError(f"lqsgw.dc_w = \"imp\", impurity {imp_index}: the solver returned no W_imp (W_iw_data).")
+    Wdd = np.asarray(Res['W_iw_data'][0])
+    if not (Wdd.ndim == 3 and Wdd.shape[1:] == (n, n)):
+        raise RuntimeError(f"lqsgw.dc_w = \"imp\", impurity {imp_index}: W_iw_data has shape {Wdd.shape}, expected "
+                           f"(nw, {n}, {n}) (density-density, static h_int part removed).")
+    if Wdd.shape[0] != U.shape[0]:
+        raise RuntimeError(f"lqsgw.dc_w = \"imp\", impurity {imp_index}: W_imp has {Wdd.shape[0]} bosonic frequencies, "
+                           f"U has {U.shape[0]}.")
+    W = U.copy()
+    for a in range(n):
+        for b in range(n):
+            W[:, a, a, b, b] = V[a, a, b, b] + Wdd[:, a, b]
+    w0 = np.array([W[0, a, a, a, a].real for a in range(n)]) * Hartree_eV
+    if coqui_mpi.root():
+        u0 = np.array([U[0, a, a, a, a].real for a in range(n)]) * Hartree_eV
+        winf = np.array([(W[-1, a, a, a, a] - U[-1, a, a, a, a]).real for a in range(n)]) * Hartree_eV
+        coqui.app_log(1, f"qpGW+EDMFT: double counting with W_imp = U - U chi_imp U (lqsgw.dc_w = imp), impurity "
+                         f"{imp_index}: U(0)_aaaa {np.round(u0, 3)} eV, W_imp(0)_aaaa {np.round(w0, 3)} eV, "
+                         f"[W_imp - U](i nu_max)_aaaa {np.round(winf, 4)} eV\n")
+    if np.any(w0 <= 0.0):
+        raise RuntimeError(f"lqsgw.dc_w = \"imp\", impurity {imp_index}: W_imp(0)_aaaa is not positive "
+                           f"({np.round(w0, 3)} eV): chi_imp(0) overscreens U.")
+    return iaft.w_to_tau_phsym(W - V[None], stats='b')
+
+
+def _mott_reference_cycle(mf, h_int, proj_info, dmft_state, qp_backbone, coqui_chkpt_h5, gloc_params, cycle):
+    """
+    One outer cycle of the Mott reference (``lqsgw.reference = "mott"``, coqui.dmft.mott_ref):
+      1. Sigma_M <- Sigma_M + alpha (G_M,loc^-1 - G_loc^-1) and its causal pole fit (skipped while no impurity solution
+         exists: Sigma_M = 0, G_M = G_qp, i.e. Stage 1a);
+      2. G_M (aux checkpoint embed/iter1);
+      3. lattice: the one-shot GW Dyson step on G_M -> main scf/iter{N+1} (W with P^dag (Pi_imp - Pi_DC) P when
+         mott.lattice_pi);
+      4. U: crpa on G_M (u_mode fixed; the EDMFT U of u_mode edmft is built in the inner loop).
+    Sets qp_backbone['ref'] (where G_M lives) and qp_backbone['u_weiss_iw'].
+    """
+    ref = qp_backbone['mott_ref']
+    coqui_mpi = h_int.mpi()
+    coqui.app_log(1, f"[GW+EDMFT cycle {cycle}] Mott reference update")
+    coqui.app_log(1, "------------------------------------------")
+    ref.ensure_aux()
+    with HDFArchive(coqui_chkpt_h5, 'r') as ar:
+        has_embed = 'embed' in ar.keys()
+        g_src = "embed" if has_embed else "scf"
+        g_it = ar[f"{g_src}/final_iter"]
+    have_imp = has_embed or dmft_state.local_sigma_w is not None
+
+    # 1. the reference local G of the current Sigma_M, and the lattice local G
+    if ref.sig is None:
+        gp = dict(gloc_params, greens_func_source="scf", greens_func_iteration=qp_backbone['qp_iter'])
+        Gref_loc = ref.local_blocks(coqui.downfold_local_gf(mf, gp, projector_info=proj_info), mf)
+        ref_name = "G_qp,loc (Sigma_M = 0)"
+    else:
+        if not ref.has_gm():
+            ref.build_gm(mf, proj_info)
+        Gref_loc = ref.gloc(mf, proj_info)
+        ref_name = f"G_M,loc (cycle {ref.cycle})"
+    diag = {}
+    if have_imp:
+        gp = dict(gloc_params, greens_func_source=g_src, greens_func_iteration=g_it)
+        Gloc = ref.local_blocks(coqui.downfold_local_gf(mf, gp, projector_info=proj_info), mf)
+        if coqui_mpi.root():
+            ref.describe_g(Gref_loc, ref_name)
+            ref.describe_g(Gloc, f"G_loc of the lattice ({g_src}/iter{g_it})")
+            dmax = max(np.abs(a - b).max() for a, b in zip(Gref_loc, Gloc))
+            coqui.app_log(1, f"  max |G_ref,loc - G_loc|(tau) = {dmax:.3e}  (zero at the Mott-reference fixed point)\n")
+            diag['gref_minus_gloc'] = dmax
+        n_update = int(qp_backbone['mott'].get('n_update', 1))
+        for j in range(n_update):
+            diag.update(ref.update(Gref_loc, Gloc))
+            if j < n_update - 1:
+                ref.build_gm(mf, proj_info)
+                Gref_loc = ref.gloc(mf, proj_info)
+                if coqui_mpi.root():
+                    dmax = max(np.abs(a - b).max() for a, b in zip(Gref_loc, Gloc))
+                    coqui.app_log(1, f"  refinement {j+1}/{n_update}: max |G_M,loc - G_loc|(tau) = {dmax:.3e}\n")
+    else:
+        coqui.app_log(1, "  no impurity solution yet: Sigma_M = 0, the reference is G_qp (Stage 1a limit)\n")
+
+    # 2. G_M
+    if ref.sig is not None:
+        mu_m = ref.build_gm(mf, proj_info)
+        G_m = ref.gloc(mf, proj_info)
+        if coqui_mpi.root():
+            coqui.app_log(1, f"  mu_M = {mu_m*Hartree_eV:.4f} eV")
+            ref.describe_g(G_m, f"G_M,loc (cycle {ref.cycle})")
+        qp_backbone['ref'] = {'prefix': ref.aux_prefix, 'outdir': ref.outdir, 'source': 'embed', 'iteration': 1}
+        diag['mu_M'] = mu_m
+
+        # 3. the lattice of this cycle
+        local_pi = dmft_state.local_pi_w if qp_backbone['mott'].get('lattice_pi', False) else None
+        dF, dS = ref.lattice_gw(h_int, qp_backbone['full_g'], proj_info, qp_backbone['full_iter'], local_pi=local_pi)
+        diag['lattice_dF'], diag['lattice_dSigma'] = dF, dS
+    else:
+        qp_backbone['ref'] = None
+
+    # 4. U on the reference G
+    if qp_backbone['u_mode'] == 'fixed' or qp_backbone['u_weiss_iw'] is None:
+        u_params = dict(qp_backbone['u_params'])
+        if qp_backbone['ref'] is not None:
+            u_params.update({'outdir': ref.outdir, 'prefix': ref.aux_prefix,
+                             'greens_func_source': 'embed', 'greens_func_iteration': 1})
+        else:
+            u_params.update({'greens_func_source': 'scf', 'greens_func_iteration': qp_backbone['qp_iter']})
+        coqui.app_log(1, f"  U = {u_params['screen_type']} on {'G_M' if qp_backbone['ref'] else 'G_qp'}"
+                         + (f", QP bands [{u_params['crpa_qp_band_first']}, {u_params['crpa_qp_band_last']}]"
+                            if 'crpa_qp_band_first' in u_params else
+                        f", active states by weight in {u_params['crpa_qp_active_wannier']}"
+                        if 'crpa_qp_active_wannier' in u_params else ", active states by projector weight")
+                         + (" (initial U of u_mode edmft)" if qp_backbone['u_mode'] == 'edmft' else "") + "\n")
+        qp_backbone['u_weiss_iw'] = _lqsgw_u_weiss(h_int, u_params, proj_info, dmft_state, qp_backbone['u_scale'])
+        for i, u in enumerate(qp_backbone['u_weiss_iw']):
+            Vloc = dmft_state.solver_inputs[i].get('Vloc')
+            if Vloc is not None and coqui_mpi.root():
+                U, Up, J, _ = coqui_dmft.hubbard_kanamori_coulomb(Vloc + u[0])
+                coqui.app_log(1, f"  impurity {i}: U(0) Kanamori U {U*Hartree_eV:.4f}, U' {Up*Hartree_eV:.4f}, "
+                                 f"J {J*Hartree_eV:.4f} eV")
+                diag[f'imp{i}_U0'] = U * Hartree_eV
+    if ref.sig is not None:
+        ref.save(diag)
     coqui_mpi.barrier()
-    return {'qp_iter': qp_iter, 'full_iter': qp_iter + 1, 'u_weiss_iw': u_weiss_iw}
 
 
 def _option2_cycle_diagnostics(mf, proj_info, dmft_state, coqui_chkpt_h5,
@@ -866,29 +1236,66 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
         with HDFArchive(coqui_chkpt_h5, 'r') as ar:
             greens_func_source = "embed" if "embed" in ar.keys() else "scf"
             greens_func_iteration = ar[f"{greens_func_source}/final_iter"]
-        if qp_backbone is not None and greens_func_source == "scf" and greens_func_iteration != qp_backbone['full_iter']:
-            raise RuntimeError(f"qpGW+EDMFT: the bath G must come from scf/iter{qp_backbone['full_iter']} "
-                               f"(the full lattice G), but scf/final_iter = {greens_func_iteration}.")
+        if qp_backbone is not None and greens_func_source == "scf":
+            if greens_func_iteration != qp_backbone['full_iter']:
+                raise RuntimeError(f"qpGW+EDMFT: scf/final_iter = {greens_func_iteration}, expected the one-shot "
+                                   f"Dyson step scf/iter{qp_backbone['full_iter']}.")
+            if qp_backbone['bath'] == 'qp':
+                # before the first embedding the QP bath is G_qp itself (Sigma_imp = Sigma_DC)
+                greens_func_iteration = qp_backbone['qp_iter']
 
         # downfold for W_loc
         # greens_func_source and greens_func_iteration should be fixed during the inner loop
+        u_mode = qp_backbone.get('u_mode', 'fixed') if qp_backbone is not None else None
+        bosonic_edmft = (u_mode == 'edmft' and dmft_state.local_pi_w is not None)
+        ghost_ref = qp_backbone.get('ghost_ref') if qp_backbone is not None else None
+        local_pi_emb = dmft_state.local_pi_w if (qp_backbone is None or bosonic_edmft) else None
+        if ghost_ref is not None:
+            # ghost.imp_pi_neutral: W_emb holds the Pi_imp at fixed total shell charge (no-op without the option)
+            local_pi_emb = ghost_ref.lattice_pi(local_pi_emb, "W_emb of the Weiss field")
         Vloc, Wloc_t = coqui.downfold_coulomb(
             h_int, wloc_params,
             projector_info=proj_info,
-            local_polarizabilities=None if qp_backbone is not None else dmft_state.local_pi_w
+            local_polarizabilities=local_pi_emb
         )
+        # qpGW+EDMFT with lqsgw.u_mode = "edmft": Wloc_t above is W_emb (P_qp + P^dag (Pi_imp - Pi_DC) P), used for
+        # U = [W_emb^-1 + Pi_imp]^-1; the double counting keeps the lattice's own W_loc[G_qp] (no impurity Pi),
+        # the W of the Sigma_c^lat that the DC removes.
+        # With the Mott reference and mott.lattice_pi the lattice Sigma_c itself is built with W_emb, so the DC keeps
+        # W_emb,loc (Wloc_t above) and no plain downfold is needed.
+        lattice_pi = qp_backbone is not None and qp_backbone.get('mott', {}).get('lattice_pi', False) \
+            and qp_backbone.get('ref') is not None
+        Wqp_t = None
+        if bosonic_edmft and not lattice_pi:
+            # plain RPA W of the lattice G: no impurity polarization and no stored ladder (ghost.ladder)
+            plain = {k: v for k, v in wloc_params.items()
+                     if not (k.startswith('pol_vertex') or k.startswith('vertex_'))}
+            _, Wqp_t = coqui.downfold_coulomb(h_int, plain, projector_info=proj_info,
+                                              local_polarizabilities=None)
 
-        # qpGW+EDMFT: G_qp,loc for the double counting (the LQSGW iteration, rebuilt from its QP spectrum)
+        # qpGW+EDMFT: G_qp,loc for the double counting (the LQSGW iteration, rebuilt from its QP spectrum), or G_M,loc
+        # of the Mott reference (lqsgw.reference = "mott")
         Gqp_loc_C = None
-        if qp_backbone is not None:
+        if qp_backbone is not None and qp_backbone.get('ghost_gm_loc') is not None:
+            # ghost-QSGW reference: G_M,loc of this cycle (the local G the lattice GW step was evaluated on)
+            Gqp_loc_C = qp_backbone['ghost_gm_loc']
+        elif qp_backbone is not None:
             gqp_params = dict(gloc_params)
             gqp_params["greens_func_source"] = "scf"
             gqp_params["greens_func_iteration"] = qp_backbone['qp_iter']
+            if qp_backbone.get('ref') is not None:
+                gqp_params.update({'prefix': qp_backbone['ref']['prefix'],
+                                   'greens_func_source': qp_backbone['ref']['source'],
+                                   'greens_func_iteration': qp_backbone['ref']['iteration']})
             Gqp_t = coqui.downfold_local_gf(mf, gqp_params, projector_info=proj_info)
             Gqp_t = [Gqp_t[:, s] for s in range(Gqp_t.shape[1])]
             if mf.nspin() == 1:
                 Gqp_t = [Gqp_t[0], Gqp_t[0].copy()]
             Gqp_loc_C = dmft_state.embedding['1e'].extract(Gqp_t)
+        SigLat_loc_C = None
+        if qp_backbone is not None and qp_backbone.get('dc_dynamic', 'gw') == 'lattice':
+            SigLat_loc_C = _lattice_sigma_loc(mf, coqui_mpi, gloc_params, proj_info, dmft_state,
+                                              qp_backbone['full_iter'])
 
         # downfold for G_loc
         gloc_params["greens_func_source"] = greens_func_source
@@ -911,7 +1318,22 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
         Wloc_C    = dmft_state.embedding['2e'].extract(Wloc_t)
         Vloc_C    = [ V[0] for V in Vloc_C ]      # spinless
         Wloc_C    = [ W_t[0] for W_t in Wloc_C ]  # spinless
+        Wqp_C     = None
+        if Wqp_t is not None:
+            Wqp_C = [ W_t[0] for W_t in dmft_state.embedding['2e'].extract([Wqp_t]) ]
 
+        if iterative_params.get('af_seed') is not None and mf.nspin() != 2:
+            raise RuntimeError("iter_alg.af_seed needs a two-spin mean field (the spin-averaged embedding of a "
+                               "one-spin run removes a staggered field).")
+        af_rows = []          # per impurity: local moment and static spin splitting (two-spin runs; _af_monitor)
+        af_pair = bool(iterative_params.get('af_pair', False))
+        af_pair_in = None     # (density matrix, h0) of impurity 0: asymmetry monitor of iter_alg.af_pair
+        if af_pair:
+            _gs = [[(str(n), int(d)) for n, d in dmft_state.solver_results[i]['gf_struct']]
+                   for i in range(len(dmft_state.solver_results))]
+            if mf.nspin() != 2 or len(Gloc_C) != 2 or _gs[0] != _gs[1]:
+                raise RuntimeError("iter_alg.af_pair needs a two-spin mean field and exactly two impurities with the "
+                                   f"same block structure (nspin {mf.nspin()}, {len(Gloc_C)} impurities).")
         for imp_index, (G_t, W_t, V) in enumerate(zip(Gloc_C, Wloc_C, Vloc_C)):
             coqui_dmft.print_title_box(f"IMPURITY {imp_index}")
 
@@ -930,12 +1352,49 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
             prev_u_weiss_iw = Input.get('u_weiss_iw')
 
             # Fermionic and bosonic Weiss fields
+            Res_w = Res
+            if ghost_ref is not None and bosonic_edmft and Res['Sigma_iw_data'] is not None and Res['Pi_iw_data']:
+                # ghost.imp_pi_neutral_weiss: the Pi of U = [W_emb^-1 + Pi]^-1 (the solver's Pi_imp without the option)
+                Res_w = dict(Res)
+                Res_w['Pi_iw_data'] = [ghost_ref.weiss_pi(np.asarray(Res['Pi_iw_data'][0]))] \
+                    + list(Res['Pi_iw_data'][1:])
             Input['g_weiss_iw'], Input['u_weiss_iw'] = _compute_weiss_fields(
-                coqui_mpi, Res, Input, solver_params, dmft_state.iaft
+                coqui_mpi, Res_w, Input, solver_params, dmft_state.iaft
             )
-            if qp_backbone is not None:
+            if qp_backbone is None and iterative_params.get('u_scale', 1.0) != 1.0:
+                # iter_alg.u_scale (diagnostic): U = V + u_scale (U - V) for the solver, the level tracking and the
+                # static DC; the dynamic DC below keeps the lattice W_loc
+                _us = iterative_params['u_scale']
+                _u0 = np.asarray(Input['u_weiss_iw'])[0]
+                _v = np.asarray(Input['Vloc'])
+                _intra = lambda u: float(np.mean([(_v[a, a, a, a] + u[a, a, a, a]).real
+                                                  for a in range(_v.shape[0])])) * Hartree_eV
+                Input['u_weiss_iw'] = _us * np.asarray(Input['u_weiss_iw'])
+                coqui.app_log(1, f"iter_alg.u_scale: impurity {imp_index}, U = V + {_us} (U - V) [diagnostic]: "
+                                 f"intra-orbital U(0) {_intra(_u0):.4f} -> {_intra(_us * _u0):.4f} eV\n")
+            if qp_backbone is not None and bosonic_edmft and Res['Sigma_iw_data'] is not None:
+                # lqsgw.u_mode = "edmft": keep U = [W_emb^-1 + Pi_imp]^-1 from _compute_weiss_fields
+                coqui.app_log(1, "qpGW+EDMFT: bosonic Weiss field U = [W_emb^-1 + Pi_imp]^-1 (lqsgw.u_mode = edmft)\n")
+            elif qp_backbone is not None:
                 # qpGW+EDMFT Stage 1: the bosonic Weiss field is the fixed U of the lattice stage
                 Input['u_weiss_iw'] = qp_backbone['u_weiss_iw'][imp_index].copy()
+                if Res['Sigma_iw_data'] is None and solver_params.get('init_imp_results', 'dc') == 'dc':
+                    # First iteration: Sigma_imp starts at Sigma_DC itself (G_qp,loc, fixed U), not at the local
+                    # GW of the bath G with the [W^-1 + Pi_rpa]^-1 interaction of init_weiss_fields_w.
+                    gqp_t = coqui_dmft.blk_arr_to_arr(Gqp_loc_C[imp_index], Input['gf_struct'])
+                    vhf_init = coqui_dmft.eval_hf_dc(
+                        -dmft_state.iaft.tau_interpolate(gqp_t, dmft_state.iaft.beta, stats='f')[0],
+                        Input['Vloc'], Input['u_weiss_iw'][0] + Input['Vloc'])
+                    sigma_init = dmft_state.iaft.tau_to_w(coqui_dmft.eval_gw_dc_t(
+                        gqp_t, coqui_dmft.dd_mask_w(Input['Wloc_t']) if qp_backbone.get('dc_dd', False)
+                        else Input['Wloc_t']), stats='f')
+                    if SigLat_loc_C is not None:
+                        # the dynamic DC is the lattice's local Sigma_c: start Sigma_imp there
+                        sigma_init = dmft_state.iaft.tau_to_w(
+                            coqui_dmft.blk_arr_to_arr(SigLat_loc_C[imp_index], Input['gf_struct']), stats='f')
+                    gloc_t_mat = coqui_dmft.blk_arr_to_arr(Input['Gloc_t'], Input['gf_struct'])
+                    Input['g_weiss_iw'] = coqui_dmft.compute_weiss_fermion_w(
+                        dmft_state.iaft.tau_to_w(gloc_t_mat, stats='f'), vhf_init, sigma_init)
             Input['u_weiss_iw'] = coqui_dmft.fit_u_weiss(
                 Input['u_weiss_iw'], dmft_state.iaft, solver_params.get("causal_projection")
             )
@@ -948,9 +1407,15 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
                 imp_index=imp_index, verbose=coqui_mpi.root()
             )
 
+            if iterative_params.get('u_tracking', False):
+                # iter_alg.u_tracking: the impurity levels follow the Weiss interaction of this cycle
+                Input['g_weiss_iw'] = _u_tracking_weiss(
+                    dmft_state, Input, solver_chkpt_h5, imp_index, iterative_params.get('mixing', 0.7),
+                    solver_params.get('screen_j', False))
+
             # h0: (nspin, norb, norb), delta_iw: (niw, nspin, norb, norb)
-            Input['h0'], Input['delta_iw'] = coqui_dmft.extract_h0_and_delta(
-                Input['g_weiss_iw'], dmft_state.iaft
+            Input['h0'], Input['delta_iw'] = _extract_h0_and_delta(
+                Input['g_weiss_iw'], dmft_state.iaft, int(iterative_params.get('h0_tail_mult', 10))
             )
 
             # Impurity retardation policy. "dynamic" (default) is a pass-through.
@@ -996,7 +1461,30 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
 
             dmft_state.save_impurity_inputs(solver_chkpt_h5, imp_index)
 
+            if af_pair and imp_index == 0:
+                af_pair_in = (np.array(dm), np.array(Input['h0']))
+            if af_pair and imp_index == 1:
+                # iter_alg.af_pair: impurity 1 is not solved. Its stored results (impurity and double counting,
+                # after damping and seeds) are those of impurity 0 with the two spins exchanged; its inputs above
+                # are its own (saved), and their distance from the spin-exchanged inputs of impurity 0 measures how
+                # far the lattice is from the antiferromagnetic relation between the two sites.
+                _d_dm = np.max(np.abs(np.einsum('saa->sa', dm).real
+                                      - np.einsum('saa->sa', af_pair_in[0]).real[::-1]))
+                _d_h0 = np.max(np.abs(np.einsum('saa->sa', np.asarray(Input['h0'])).real
+                                      - np.einsum('saa->sa', af_pair_in[1]).real[::-1])) * Hartree_eV
+                coqui.app_log(1, f"iter_alg.af_pair: impurity 1 = impurity 0 with the spins exchanged (not solved). "
+                                 f"Inputs of impurity 1 vs spin-exchanged inputs of impurity 0: max |dn| "
+                                 f"{_d_dm:.5f}, max |dh0| {_d_h0:.4f} eV\n")
+                _af_pair_copy(dmft_state.solver_results[0], Res)
+                if coqui_mpi.root():
+                    af_rows.append((np.diag(dm[0]).real - np.diag(dm[1]).real, _static_spin_splitting(Res),
+                                    (dmft_state.iaft.beta / np.pi) * np.array([np.diag(g_beta_half[s]).real
+                                                                               for s in (0, 1)]) / Hartree_eV))
+                dmft_state.save_impurity_results(solver_chkpt_h5, imp_index)
+                continue
+
             # Convert CoQuí outputs to TRIQS containers
+            _check_h0_offdiag(Input['h0'], Res['gf_struct'], solver_params, f"impurity {imp_index}")
             h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
                 Input['h0'], delta_iw_solver, Vloc_solver, u_weiss_iw_solver,
                 dmft_state.iaft, gf_struct = Res['gf_struct'],
@@ -1031,6 +1519,8 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
             # Causal projection
             coqui_dmft.fit_impurity_results_boson(
                 Res, dmft_state.iaft, solver_params.get("causal_projection"))
+            coqui_dmft.fit_impurity_results_fermion(
+                Res, dmft_state.iaft, solver_params.get("causal_projection"))
 
             conv_metrics = _edmft_convergence_check(coqui_mpi, imp_index, Input, Res, dmft_state.iaft,
                                                     prev_g_weiss_iw, prev_u_weiss_iw)
@@ -1060,25 +1550,79 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
 
             # GW double counting contributions (current implementation uses Gloc/Wloc inputs;
             # qpGW+EDMFT uses G_qp,loc, the propagator of the lattice diagrams it replaces)
+            dc_on_gqp = qp_backbone is not None and qp_backbone.get('dc_g', 'qp') == 'qp'
+            W_dc = (coqui_dmft.chemistry_to_product_basis(Wqp_C[imp_index]) if Wqp_C is not None
+                    else Input['Wloc_t'])
+            if qp_backbone is not None and qp_backbone.get('dc_w', 'lattice') == 'imp':
+                # lqsgw.dc_w = "imp": the W of the GW double counting is the impurity's own screened interaction
+                # W_imp = U [I - Pi_imp U]^-1 of this solve, so Sigma_imp - Sigma_DC is the beyond-GW (vertex) part of
+                # the impurity self-energy (the GW+EDMFT DC functional at the impurity fixed point).
+                W_dc = _impurity_w_tau(coqui_mpi, Input, Res, dmft_state.iaft, imp_index)
+            if qp_backbone is not None and qp_backbone.get('reference') == 'ghost':
+                # ghost-QSGW reference: the static DC is the local HF on G_M,loc (the G the lattice GW step used)
+                dc_on_gqp = True
             Res.update(
                 coqui_dmft.solve_gw_dc(
                     coqui_dmft.blk_arr_to_arr(
-                        Gqp_loc_C[imp_index] if qp_backbone is not None else Input['Gloc_t'], Res['gf_struct']),
-                    Input['Vloc'], Input['Wloc_t'], Input['u_weiss_iw'],
+                        Gqp_loc_C[imp_index] if dc_on_gqp else Input['Gloc_t'], Res['gf_struct']),
+                    Input['Vloc'], W_dc, Input['u_weiss_iw'],
                     dmft_state.iaft, density_only=True,
-                    gf_struct=Res['gf_struct']
+                    gf_struct=Res['gf_struct'],
+                    dd_dynamic=bool(qp_backbone is not None and qp_backbone.get('dc_dd', False))
                 )
             )
+            if qp_backbone is not None and qp_backbone.get('reference') == 'comdmft':
+                # ComDMFT lattice: the whole DC (static and dynamic) is inside H_nl(k)
+                Res['Sigma_iw_dc_data'] = [np.zeros_like(np.asarray(b)) for b in Res['Sigma_iw_dc_data']]
+                Res['Sigma_infty_dc'] = [np.zeros_like(np.asarray(b)) for b in Res['Sigma_infty_dc']]
+            if qp_backbone is not None and qp_backbone.get('reference') == 'ghost':
+                # ghost-QSGW reference: the local GW correlation was removed from the lattice before its QP map
+                # (coqui.dmft.ghost_ref), so the embedded dynamic DC is zero and the bath lattice is
+                # static H_x(k) + P^dag Sigma_imp(iw) P: causal by construction.
+                Res['Sigma_iw_dc_data'] = [np.zeros_like(np.asarray(b)) for b in Res['Sigma_iw_dc_data']]
+                # ghost.ladder: Pi_DC = bubble + the frozen local static-rung ladder (no-op without the option)
+                Res['Pi_iw_dc_data'] = qp_backbone['ghost_ref'].with_ladder_dc(imp_index, Res['Pi_iw_dc_data'])
+            if SigLat_loc_C is not None:
+                # lqsgw.dc_dynamic = "lattice": the dynamic DC is the lattice's own local Sigma_c, so the embedded
+                # lattice's local self-energy is exactly Sigma_imp (static DC unchanged)
+                Res['Sigma_iw_dc_data'] = coqui_dmft.arr_to_blk_arr(
+                    dmft_state.iaft.tau_to_w(
+                        coqui_dmft.blk_arr_to_arr(SigLat_loc_C[imp_index], Res['gf_struct']), stats='f'),
+                    Res['gf_struct'])
+            if qp_backbone is not None and qp_backbone.get('dc_shift', 0.0) != 0.0:
+                # lqsgw.dc_shift (diagnostic): rigid shift of the static DC on every impurity orbital
+                shift = qp_backbone['dc_shift'] / Hartree_eV
+                Res['Sigma_infty_dc'] = [np.asarray(b) + shift * np.eye(np.asarray(b).shape[-1])
+                                         for b in Res['Sigma_infty_dc']]
 
             # mixing impurity and dc solutions to facilitate convergence
             dmft_state.damp_impurity_results(
                 solver_chkpt_h5, mixing=iterative_params.get('mixing', 0.7), impurity_indices=[imp_index],
                 mix_in_first_iter=iterative_params.get('mix_in_first_iter', True)
             )
+            if qp_backbone is not None and qp_backbone.get('reference') in ('ghost', 'comdmft'):
+                # the damping mixes in the previous iteration's DC (a Stage 1a warm start carries a dynamic one):
+                # the ghost / ComDMFT bath has no dynamic DC, exactly
+                Res['Sigma_iw_dc_data'] = [np.zeros_like(np.asarray(b)) for b in Res['Sigma_iw_dc_data']]
+            if qp_backbone is not None and qp_backbone.get('reference') == 'comdmft':
+                Res['Sigma_infty_dc'] = [np.zeros_like(np.asarray(b)) for b in Res['Sigma_infty_dc']]
+            if iterative_params.get('seed') is not None:
+                # iter_alg.seed: Mott-pole floor on the stored Sigma_imp for the first cycles of this run
+                _seed_mott_pole(dmft_state, Res, dm, iterative_params['seed'], imp_index)
+            if iterative_params.get('af_seed') is not None:
+                # iter_alg.af_seed: staggered floor on the static spin splitting for the first cycles of this run
+                _seed_af(dmft_state, Res, iterative_params['af_seed'], imp_index)
+            if mf.nspin() == 2 and coqui_mpi.root():
+                af_rows.append((np.diag(dm[0]).real - np.diag(dm[1]).real, _static_spin_splitting(Res),
+                                (dmft_state.iaft.beta / np.pi) * np.array([np.diag(g_beta_half[s]).real
+                                                                           for s in (0, 1)]) / Hartree_eV))
 
             # save solver results for current impurity
             dmft_state.save_impurity_results(solver_chkpt_h5, imp_index)
-            
+
+        if af_rows:
+            _af_monitor(dmft_state, af_rows)
+
         # Embed impurity results
         dmft_state.embed_impurity_results()
 
@@ -1093,8 +1637,210 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
         coqui_mpi.barrier()
 
 
+def _u_tracking_weiss(dmft_state, Input, solver_chkpt_h5, imp_index, mixing, screen_j):
+    """iter_alg.u_tracking = true: fermionic Weiss field whose levels follow the bosonic Weiss field of this cycle.
+
+    The static part of G0^-1 = G_loc^-1 + Sigma_imp carries the stored Sigma_imp,infty, i.e. the Hartree term of the
+    Weiss interactions of the *earlier* cycles, damped (U_mix of ghost_ref.hartree_u_mixture), while the solver
+    receives the U of this cycle. With N electrons on the impurity a change dU of U(0) between two cycles moves every
+    impurity level by about dU (N - 1/2) before the stored term follows: 1.4 eV x 8.8 = 12 eV for the five Cu d
+    orbitals of La2CuO4 when a gap opens in the lattice, and the impurity loses 1.7 electrons in one cycle.
+    Here the static mean-field shift of dU = U(0) - U_mix(0) at the local density n of G_loc,
+        shift(c) = sum_{c' != c} dU(c, c') n(c') + dU(c, c) / 2,    c = (spin, orbital),
+    is added to G0^-1 (the levels are lowered by it; the c' = c term is the n^2 = n piece of the retarded
+    density-density interaction). At self-consistency U = U_mix and the shift vanishes: the fixed point is unchanged.
+    """
+    from coqui.dmft.ghost_ref import hartree_u_mixture
+    import triqs.utility.mpi as mpi
+    last = dmft_state.iteration - 1
+    res = None
+    if mpi.is_master_node() and last >= 0:
+        try:
+            res = hartree_u_mixture(solver_chkpt_h5, last, imp_index, mixing)
+        except (RuntimeError, KeyError):
+            res = None
+    res = mpi.bcast(res)
+    g0 = np.array(Input['g_weiss_iw'], dtype=complex)
+    if res is None:
+        coqui.app_log(1, f"iter_alg.u_tracking: impurity {imp_index}, no stored Weiss interaction before iteration "
+                         f"{dmft_state.iteration}: no level shift\n")
+        return g0
+    u_mix, u_last, n_used = res
+    u_now = np.asarray(Input['u_weiss_iw'])[0]
+    # (s1, s2, a, b) density-density matrix of dU, as the solver builds it (triqs_utils.to_triqs_containers)
+    du = coqui_dmft.dynamic_4idx_u_to_dd_basis((u_now - u_mix)[None], nspin=2, screen_j=screen_j)[0].real
+    gloc_t = coqui_dmft.blk_arr_to_arr(Input['Gloc_t'], Input['gf_struct'])
+    dm = -dmft_state.iaft.tau_interpolate(gloc_t, dmft_state.iaft.beta, 'f')[0]
+    occ = np.array([np.diag(dm[0]).real, np.diag(dm[-1]).real])
+    ns, nb = g0.shape[1], g0.shape[2]
+    shift = np.einsum('stab,tb->sa', du, occ)
+    for s in range(2):
+        for a in range(nb):
+            shift[s, a] += du[s, s, a, a] * (0.5 - occ[s, a])
+    for s in range(ns):
+        for w in range(g0.shape[0]):
+            g0[w, s] = np.linalg.inv(np.linalg.inv(g0[w, s]) + np.diag(shift[s]))
+    v = np.asarray(Input['Vloc'])
+    intra = lambda u: float(np.mean([(v[a, a, a, a] + u[a, a, a, a]).real for a in range(nb)])) * Hartree_eV
+    coqui.app_log(1, f"iter_alg.u_tracking: impurity {imp_index}, intra-orbital U(0) {intra(u_now):.4f} eV now, "
+                     f"{intra(u_mix):.4f} eV in the stored Sigma_imp,infty (iterations {last - n_used + 1}..{last}, "
+                     f"mixing {mixing}); levels lowered by (eV, spin 0) "
+                     f"{np.array2string(shift[0] * Hartree_eV, precision=3, floatmode='fixed')}\n")
+    return g0
+
+
+def _seed_mott_pole(dmft_state, Res, dm, seed, imp_index):
+    """
+    iter_alg.seed = { delta, eps = 0, hold = 1, orbitals = "auto", impurities = [0] }: start the GW+EDMFT loop from a
+    lattice G with a Mott gap. For the first ``hold`` EDMFT iterations of this run the stored (damped) impurity
+    self-energy of the seeded orbitals is given a pole delta^2 / (i w - eps), eps measured from the chemical potential,
+    as a FLOOR: the weight read from Im Sigma(i w_0) is raised to delta^2 when it is below, and left alone when the
+    solver already holds a larger pole. The embedding that follows then builds a lattice G with no weight of that
+    orbital at eps (a gap around mu for eps = 0, whatever mu the particle number needs), so the next GW step, W and
+    Weiss field are those of an insulator. After ``hold`` iterations nothing is added and the seed decays through the
+    damping (factor 1 - mixing per iteration) unless the impurity solution sustains the pole itself.
+    "auto" seeds the orbital of the bath G_loc closest to half filling.
+    """
+    if imp_index not in seed.get('impurities', [0]):
+        return
+    start = seed.setdefault('_start', dmft_state.iteration)
+    n = dmft_state.iteration - start
+    hold = int(seed.get('hold', 1))
+    wn = dmft_state.iaft.wn_mesh('f')
+    iw = 1j * wn * np.pi / dmft_state.iaft.beta
+    i0 = np.where(wn == 1)[0][0]
+    w0 = iw[i0].imag
+    eps = float(seed.get('eps', 0.0)) / Hartree_eV
+    delta2 = (float(seed['delta']) / Hartree_eV) ** 2
+    sig = np.array(coqui_dmft.blk_arr_to_arr(Res['Sigma_iw_data'], Res['gf_struct']), dtype=complex)
+    orbs = seed.setdefault('_orbs', {})
+    if imp_index not in orbs:
+        o = seed.get('orbitals', 'auto')
+        if isinstance(o, str):
+            occ = 0.5 * (np.diag(dm[0]).real + np.diag(dm[-1]).real)
+            o = [int(np.argmax(occ * (1.0 - occ)))]
+        orbs[imp_index] = [int(i) for i in o]
+    ev2 = Hartree_eV ** 2
+    for o in orbs[imp_index]:
+        for s in range(sig.shape[1]):
+            have = -sig[i0, s, o, o].imag * (w0 * w0 + eps * eps) / w0
+            add = max(0.0, delta2 - have) if n < hold else 0.0
+            sig[:, s, o, o] += add / (iw - eps)
+            coqui.app_log(1, f"iter_alg.seed: impurity {imp_index} orbital {o} spin {s}, seeded iteration {n + 1} "
+                             f"(hold {hold}): pole weight from Im Sigma(i w0) {have * ev2:.4f} eV^2, added "
+                             f"{add * ev2:.4f} eV^2 (floor {delta2 * ev2:.4f} eV^2 at eps = {eps * Hartree_eV:.3f} eV)"
+                             + ("" if n < hold else " -- released") + "\n")
+    Res['Sigma_iw_data'] = coqui_dmft.arr_to_blk_arr(sig, Res['gf_struct'])
+
+
+def _af_pair_copy(Res0, Res1):
+    """
+    iter_alg.af_pair: the stored results of impurity 1 become those of impurity 0 with the two spins exchanged
+    (two-sublattice antiferromagnet: site 2 is site 1 under time reversal). Spin-resolved block lists and TRIQS block
+    functions are exchanged between 'up_i' and 'down_i'; spin-summed quantities (polarization, screened interaction,
+    density correlation) and scalars are copied. Res1 keeps its own block structure and meshes.
+    """
+    def other(name):
+        name = str(name)
+        if name.startswith('up'):
+            return 'down' + name[2:]
+        if name.startswith('down'):
+            return 'up' + name[4:]
+        raise RuntimeError(f"iter_alg.af_pair: block name {name!r} is neither up_* nor down_*.")
+
+    def dup(v):
+        if isinstance(v, (list, tuple)):
+            return [dup(x) for x in v]
+        if isinstance(v, np.ndarray):
+            return v.copy()
+        return v.copy() if hasattr(v, 'copy') else v
+
+    gs0, gs1 = Res0['gf_struct'], Res1['gf_struct']
+    for key in ('Sigma_infty', 'Sigma_iw_data', 'G_iw_data', 'Sigma_infty_dc', 'Sigma_iw_dc_data'):
+        if Res0.get(key) is not None:
+            Res1[key] = coqui_dmft.spin_flip_blocks(Res0[key], gs0, gs1)
+    for key in ('G_iw', 'Sigma_iw'):
+        if Res0.get(key) is not None:
+            g = Res0[key].copy()
+            for name, blk in g:
+                blk << Res0[key][other(name)]
+            Res1[key] = g
+    if Res0.get('orbital_occupations') is not None:
+        occ = Res0['orbital_occupations']
+        Res1['orbital_occupations'] = {name: np.array(occ[other(name)]) for name in occ.keys()}
+    for key in ('Pi_iw_data', 'W_iw_data', 'Pi_iw_dc_data', 'Pi_iw', 'W_iw', 'Chi_iw', 'mu_imp', 'density',
+                'convergence', 'causality', 'average_order', 'average_sign'):
+        if Res0.get(key) is not None:
+            Res1[key] = dup(Res0[key])
+
+
+def _static_spin_splitting(Res):
+    """Per orbital, [(Sigma_infty - Sigma_infty_dc)(spin 0) - (the same)(spin 1)] / 2 of the stored impurity results
+    (Hartree): half the spin splitting of the static term that the embedding adds to the lattice."""
+    s = np.asarray(coqui_dmft.blk_arr_to_arr(Res['Sigma_infty'], Res['gf_struct']))
+    d = np.asarray(coqui_dmft.blk_arr_to_arr(Res['Sigma_infty_dc'], Res['gf_struct']))
+    net = np.einsum('saa->sa', s - d).real
+    return 0.5 * (net[0] - net[-1])
+
+
+def _seed_af(dmft_state, Res, seed, imp_index):
+    """
+    iter_alg.af_seed = { h, hold = 1, orbitals = [0], signs = [1, -1] }: start the loop of a two-spin run from an
+    antiferromagnetic lattice. For the first ``hold`` EDMFT iterations of this run the stored (damped) static impurity
+    self-energy of the seeded orbitals of impurity I gets the spin splitting sign_I * h as a FLOOR: with
+        d = sign_I * [(Sigma_infty - Sigma_infty_dc)(spin 0) - (the same)(spin 1)] / 2
+    (the staggered field the embedding adds to the lattice, static part), max(0, h - d) is added to spin 0 and
+    subtracted from spin 1, times sign_I. sign_I = +1 pushes spin 0 up on impurity I (its hole goes to spin 0), the
+    convention of inputs/af/af_seed.py; sign 0 leaves an impurity alone; impurities beyond the list are not seeded.
+    Nothing is added when the solution already holds a splitting of that sign >= h, and nothing after ``hold``
+    iterations: the seed then decays through the damping (factor 1 - mixing per iteration) unless the impurity
+    solution sustains the moment itself. The spin-summed static term is not changed.
+    """
+    signs = [int(x) for x in seed.get('signs', [1, -1])]
+    sgn = signs[imp_index] if imp_index < len(signs) else 0
+    if sgn == 0:
+        return
+    start = seed.setdefault('_start', dmft_state.iteration)
+    n = dmft_state.iteration - start
+    hold = int(seed.get('hold', 1))
+    h = float(seed['h']) / Hartree_eV
+    sinf = np.array(coqui_dmft.blk_arr_to_arr(Res['Sigma_infty'], Res['gf_struct']))
+    if sinf.shape[0] != 2:
+        raise RuntimeError(f"iter_alg.af_seed: impurity {imp_index} has {sinf.shape[0]} spin block(s), expected 2.")
+    split = _static_spin_splitting(Res)
+    for o in [int(i) for i in seed.get('orbitals', [0])]:
+        have = sgn * split[o]
+        add = max(0.0, h - have) if n < hold else 0.0
+        sinf[0, o, o] += sgn * add
+        sinf[1, o, o] -= sgn * add
+        coqui.app_log(1, f"iter_alg.af_seed: impurity {imp_index} orbital {o} (sign {sgn:+d}), seeded iteration "
+                         f"{n + 1} (hold {hold}): static staggered splitting held {have * Hartree_eV:+.4f} eV, added "
+                         f"{add * Hartree_eV:.4f} eV (floor {h * Hartree_eV:.4f} eV)"
+                         + ("" if n < hold else " -- released") + "\n")
+    Res['Sigma_infty'] = coqui_dmft.arr_to_blk_arr(sinf, Res['gf_struct'])
+
+
+def _af_monitor(dmft_state, rows):
+    """Two-spin runs: local moments of the bath G_loc and static spin splitting of the stored impurity results, per
+    impurity, and the staggered / uniform combinations for an impurity pair (one grep-able block per iteration).
+    rows[I] = (n_up - n_dn per orbital, static splitting per orbital (Hartree), -beta/pi G(beta/2) per spin and
+    orbital (1/eV))."""
+    fmt = lambda v: np.array2string(np.asarray(v), precision=4, floatmode='fixed', suppress_small=True)
+    msg = f"AF monitor, EDMFT iteration {dmft_state.iteration} (spin 0 minus spin 1; G_loc is the bath of this cycle):\n"
+    for i, (m, split, a0) in enumerate(rows):
+        msg += (f"  impurity {i}: moment {m.sum():+.4f}, per orbital {fmt(m)}; static splitting of Sigma_imp - DC "
+                f"per orbital (eV, half the spin difference) {fmt(split * Hartree_eV)}\n"
+                f"  impurity {i}: -beta/pi G(beta/2) spin 0 {fmt(a0[0])}, spin 1 {fmt(a0[1])} 1/eV\n")
+    if len(rows) == 2 and rows[0][0].shape == rows[1][0].shape:
+        m0, m1 = rows[0][0], rows[1][0]
+        msg += (f"  pair: staggered moment (m0 - m1)/2 = {0.5 * (m0.sum() - m1.sum()):+.4f}, per orbital "
+                f"{fmt(0.5 * (m0 - m1))}; uniform (m0 + m1)/2 = {0.5 * (m0.sum() + m1.sum()):+.4f}; "
+                f"max |m0 + m1| per orbital {np.abs(m0 + m1).max():.4f} (0 for an exact antiferromagnet)\n")
+    coqui.app_log(1, msg)
+
+
 def _edmft_loop_fixed_gloc_and_wloc(
-        mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5, 
+        mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h5,
         gloc_params, wloc_params, solver_params_list, embed_params,
         iterative_params, num_iter):
     coqui_mpi = mf.mpi()
@@ -1163,8 +1909,8 @@ def _edmft_loop_fixed_gloc_and_wloc(
             )
 
             # h0: (nspin, norb, norb), delta_iw: (niw, nspin, norb, norb)
-            Input['h0'], Input['delta_iw'] = coqui_dmft.extract_h0_and_delta(
-                Input['g_weiss_iw'], dmft_state.iaft
+            Input['h0'], Input['delta_iw'] = _extract_h0_and_delta(
+                Input['g_weiss_iw'], dmft_state.iaft, int(iterative_params.get('h0_tail_mult', 10))
             )
 
             # Impurity retardation policy. "dynamic" (default) is a pass-through.
@@ -1209,6 +1955,7 @@ def _edmft_loop_fixed_gloc_and_wloc(
             dmft_state.save_impurity_inputs(solver_chkpt_h5, imp_index)
 
             # Convert CoQuí outputs to TRIQS containers
+            _check_h0_offdiag(Input['h0'], Res['gf_struct'], solver_params, f"impurity {imp_index}")
             h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
                 Input['h0'], delta_iw_solver, Vloc_solver, u_weiss_iw_solver,
                 dmft_state.iaft, gf_struct = Res['gf_struct'],
@@ -1242,6 +1989,8 @@ def _edmft_loop_fixed_gloc_and_wloc(
             )
             # Causal projection
             coqui_dmft.fit_impurity_results_boson(
+                Res, dmft_state.iaft, solver_params.get("causal_projection"))
+            coqui_dmft.fit_impurity_results_fermion(
                 Res, dmft_state.iaft, solver_params.get("causal_projection"))
 
             conv_metrics = _edmft_convergence_check(coqui_mpi, imp_index, Input, Res, dmft_state.iaft,
@@ -1355,10 +2104,75 @@ def _compute_weiss_fields(coqui_mpi, imp_results, imp_inputs, solver_params, iaf
         )
 
 
+def _extract_h0_and_delta(g_weiss_wsab, iaft, mult, npts=3):
+    """h0 / Delta split of the fermionic Weiss field (iter_alg.h0_tail_mult).
+
+    mult >= 1: weiss.extract_h0_and_delta with high_freq_multiplier = mult (10 = the stock behaviour). That routine
+    evaluates G_weiss at mult x the last three grid frequencies THROUGH the IR basis (w_interpolate), also for mult = 1.
+    mult == 0: no interpolation. h0 is the least-squares constant of Herm[i w - G_weiss^-1](i w) = t + c / w^2 over the
+    npts highest positive frequencies of the Matsubara grid itself, Delta = i w - t - G_weiss^-1 with the same
+    hermitization and leakage check as the stock routine. Reason (La2CuO4 P2z, beta = 1000, Lambda = 5000,
+    2026-11-16): w_interpolate does not return the grid values at the top grid point there (0.03 eV off in
+    Re[i w - 1/G]), which puts a constant into Delta(i w), i.e. Delta(tau = 0+) > 0; at beta = 408 the two agree.
+    """
+    if mult >= 1:
+        return coqui_dmft.extract_h0_and_delta(g_weiss_wsab, iaft, high_freq_multiplier=mult)
+    nw, nspin, nbnd = g_weiss_wsab.shape[0], g_weiss_wsab.shape[1], g_weiss_wsab.shape[-1]
+    w = iaft.wn_mesh('f') * np.pi / iaft.beta
+    idx = np.argsort(w)[-npts:]
+    eye = np.eye(nbnd)
+    ginv = np.array([[np.linalg.inv(g_weiss_wsab[n, s]) for s in range(nspin)] for n in range(nw)])
+    design = np.stack([np.ones(npts), 1.0 / w[idx] ** 2], axis=1)
+    t_sab = np.zeros((nspin, nbnd, nbnd), dtype=complex)
+    for s in range(nspin):
+        a = np.array([1j * w[n] * eye - ginv[n, s] for n in idx])
+        a = 0.5 * (a + a.conj().transpose(0, 2, 1))
+        t_sab[s] = np.linalg.lstsq(design, a.reshape(npts, -1), rcond=None)[0][0].reshape(nbnd, nbnd)
+    delta = 1j * w[:, None, None, None] * eye - t_sab[None] - ginv
+    for n_neg in range(nw // 2 + nw % 2):
+        n_pos = nw - 1 - n_neg
+        if n_pos == n_neg:
+            continue
+        for s in range(nspin):
+            delta[n_pos, s] = 0.5 * (delta[n_pos, s] + delta[n_neg, s].conj().T)
+            delta[n_neg, s] = delta[n_pos, s].conj().T
+    iaft.check_leakage(delta, 'f', 'delta', w_input=True)
+    return t_sab, delta
+
+
+def _check_h0_offdiag(h0_sab, gf_struct, solver_params, name):
+    """
+    Off-diagonal elements of the impurity's local one-body term h0, in two classes.
+
+    Inside a block of ``gf_struct``: CT-SEG reads only the diagonal of the local one-body term (work_data.cpp:
+    ``mu(col) = -h_loc0(col, col)``), so such an element would be dropped by the solver without a message. Stop when
+    the largest one exceeds ``h0_offdiag_max`` (impurity key, Hartree, default 1e-3).
+
+    Between blocks: dropped by the block structure itself (``h0_operator`` keeps the blocks only; G_loc, Sigma_imp and
+    the embedded double counting are block matrices too, so the cycle is consistent). It is printed, not fatal: it
+    measures what the block structure leaves out. With 1x1 blocks the Weiss field of an orbital is built from its own
+    G_loc element, so an element here comes from the static double counting of the first iteration (full-tensor HF),
+    i.e. from interaction elements that the density-density solver does not have in this basis.
+    """
+    lim = float(solver_params.get('h0_offdiag_max', 1e-3))
+    blks = coqui_dmft.arr_to_blk_arr(np.asarray(h0_sab), gf_struct)
+    inside = max(float(np.abs(b - np.diag(np.diag(b))).max()) for b in blks)
+    between = float(np.abs(np.asarray(h0_sab) - coqui_dmft.blk_arr_to_arr(blks, gf_struct)).max())
+    coqui.app_log(1, f"{name}: largest off-diagonal element of h0 inside a solver block {inside*Hartree_eV:.4f} eV "
+                     f"(CT-SEG ignores it; limit h0_offdiag_max = {lim*Hartree_eV:.4f} eV), between blocks "
+                     f"{between*Hartree_eV:.4f} eV (left out by the block structure)")
+    if inside > lim:
+        raise RuntimeError(f"{name}: h0 has an off-diagonal element of {inside*Hartree_eV:.4f} eV inside a solver "
+                           f"block, which CT-SEG would drop silently (it uses only the diagonal of h_loc0). Rotate "
+                           f"the projector to the basis that diagonalizes the local one-body term, or raise the "
+                           f"impurity key h0_offdiag_max (Hartree; now {lim}) to accept the truncation.")
+
+
 def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
                        target_density, **solver_params):
 
     solver_params.pop('degenerate_blk_thresh', None)
+    solver_params.pop('h0_offdiag_max', None)        # consumed by _check_h0_offdiag
     solver_params.pop('set_sigma_infty_to_dc', None)
     solver_params.pop('init_imp_results', None)
     solver_params.pop("causal_projection", None)
@@ -1570,6 +2384,7 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
             iaft.check_leakage_phsym(Input['u_weiss_iw'], 'b', 'u_weiss', w_input=True)
 
         # Convert CoQuí outputs to TRIQS containers
+        _check_h0_offdiag(Input['h0'], Input['gf_struct'], solver_params, f"impurity {imp_index}")
         h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
             Input['h0'], Input['delta_iw'], Input['Vloc'], Input['u_weiss_iw'],
             iaft, gf_struct = Input['gf_struct'],
@@ -1605,6 +2420,8 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
 
         # Causal projection
         coqui_dmft.fit_impurity_results_boson(
+            Res, iaft, solver_params.get("causal_projection"))
+        coqui_dmft.fit_impurity_results_fermion(
             Res, iaft, solver_params.get("causal_projection"))
 
         solver_results.append(Res)

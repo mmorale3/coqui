@@ -1543,6 +1543,9 @@ namespace methods {
     app_log(1, "  Screening = {}\n", screen_type);
     solvers::scr_coulomb_t scr_coulomb(&ft, screen_type, _div_treatment);
     scr_coulomb.set_crpa_qp_bands(_crpa_qp_band_first, _crpa_qp_band_last);
+    scr_coulomb.set_crpa_qp_weighted(_crpa_qp_weighted);
+    scr_coulomb.set_crpa_qp_active_wannier(_crpa_qp_active_wannier);
+    if (_pol_store_vertex != nullptr) scr_coulomb.set_vertex(_pol_store_vertex);
     auto dPi_tqPQ = scr_coulomb.eval_Pi_qdep(mb_state, thc);
 
     auto[w_pgrid, w_bsize] = solvers::scr_coulomb_t::W_omega_proc_grid(mpi->comm.size(), _MF->nqpts_ibz(), ft.nw_b(), thc.Np());
@@ -1584,6 +1587,9 @@ namespace methods {
     app_log(1, "Downfolding the dynamic screened interactions with screening type = {}.\n", screen_type);
     solvers::scr_coulomb_t scr_coulomb(&ft, screen_type, _div_treatment);
     scr_coulomb.set_crpa_qp_bands(_crpa_qp_band_first, _crpa_qp_band_last);
+    scr_coulomb.set_crpa_qp_weighted(_crpa_qp_weighted);
+    scr_coulomb.set_crpa_qp_active_wannier(_crpa_qp_active_wannier);
+    if (_pol_store_vertex != nullptr) scr_coulomb.set_vertex(_pol_store_vertex);
     auto dPi_tqPQ = scr_coulomb.eval_Pi_qdep(mb_state, thc);
 
     auto[w_pgrid, w_bsize] = solvers::scr_coulomb_t::W_omega_proc_grid(mpi->comm.size(), _MF->nqpts_ibz(), ft.nw_b(), thc.Np());
@@ -1632,6 +1638,10 @@ namespace methods {
     app_log(1, "Downfolding the dynamic screened interactions with screening type = {}.\n", screen_type);
     solvers::scr_coulomb_t scr_coulomb(&ft, screen_type, _div_treatment);
     scr_coulomb.set_crpa_qp_bands(_crpa_qp_band_first, _crpa_qp_band_last);
+    scr_coulomb.set_crpa_qp_weighted(_crpa_qp_weighted);
+    scr_coulomb.set_crpa_qp_active_wannier(_crpa_qp_active_wannier);
+    utils::check(_pol_store_vertex == nullptr, "embed_eri_t::rpa_chol_eri_impl: a stored ladder vertex polarization is not "
+                 "supported in the Cholesky cRPA downfold.");
     auto dPi_tqPQ = scr_coulomb.eval_Pi_qdep(mb_state, thc);
 
     auto[w_pgrid, w_bsize] = solvers::scr_coulomb_t::W_omega_proc_grid(mpi->comm.size(), _MF->nqpts_ibz(), ft.nw_b(), thc.Np());
@@ -1857,7 +1867,8 @@ namespace methods {
       BB_ab = nda::array<ComplexType, 2>::zeros({nImpOrbs,nImpOrbs});
       // BB(a,b) = e0 * sum_skP conj(T_skIPa(0,sk,I,P,a)) * T_skIPa(0,sk,I,P,b) * chi_head(0,P)
       auto chi_head = thc.basis_head()(0, dT_skIPa.local_range(4));
-      ComplexType e0(std::sqrt(_MF->madelung()*div_correction_factor)/nkpts);
+      // 1/(nkpts*ns): the sum below runs over both spins (spin average; see projector_boson_t.cpp, 27 Nov 2026)
+      ComplexType e0(std::sqrt(_MF->madelung()*div_correction_factor)/(nkpts*ns));
       long I=0;
       for (long is = 0; is < ns; ++is) 
         for (long ik = 0; ik < nkpts; ++ik) 
@@ -1886,7 +1897,8 @@ namespace methods {
 
       auto [nsym, ns, nkpts, nImps, NQ, nImpOrbs] = T_skIPa.shape();
       auto nqpts = _MF->nqpts();
-      value_type norm(1.0/(nqpts*nkpts*nkpts));
+      // two pair-density projectors, each summed over ns*nkpts: spin average needs 1/ns per projector
+      value_type norm(1.0/(double(nqpts)*nkpts*nkpts*ns*ns));
 
       utils::check( D.size() == nImpOrbs*nImpOrbs, "Shape mismatch in diag_f.");
 
@@ -1988,7 +2000,8 @@ namespace methods {
 
       memory::array<MEM,ComplexType,2> B(index.size(), NP_tot);
       memory::array<MEM,ComplexType,2> T(index.size(), NQ_loc);
-      value_type norm(1.0/(nqpts*nkpts*nkpts));
+      // two pair-density projectors, each summed over ns*nkpts: spin average needs 1/ns per projector
+      value_type norm(1.0/(double(nqpts)*nkpts*nkpts*ns*ns));
 
       // size correction
       if(root) {

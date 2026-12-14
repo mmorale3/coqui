@@ -300,6 +300,91 @@ namespace mbpt_vertex_audit {
     app_log(2, "  vertex auxiliary pole fit: {}", name);
   }
 
+  /** downfold_coulomb: the knob carrier of a STORED static-ladder vertex polarization. The local screened interaction
+   *  of the downfold driver (W_loc of the fermionic double counting, the W of the bosonic Weiss field) is built by
+   *  embed_eri_t with its own scr_coulomb_t; without a carrier that W is the RPA (+ EDMFT) one even when the lattice
+   *  step injects the ladder, i.e. the two W's of one cycle would differ. This carrier makes eval_Pi_qdep inject the
+   *  SAME stored polarization (pol_vertex_sc_restart_file, in the frame of pol_vertex_isdf_points_file). The downfold
+   *  driver never reaches update_w, so the ladder is never solved or refreshed here: everything that would need a
+   *  solve aborts. Returns nullptr when no ladder is requested (pol_vertex = "none", pol_vertex_inject = "none"). */
+  template<typename MF_ptr_t>
+  inline std::unique_ptr<solvers::vertex_t> make_pol_store_carrier(const imag_axes_ft::IAFT *ft, MF_ptr_t const& mf,
+                                                                   ptree const& pt, std::string const& div_treatment,
+                                                                   std::string const& screen_type, std::string const& driver) {
+    auto pol_vertex = io::tolower_copy(io::get_value_with_default<std::string>(pt,"pol_vertex","none"));
+    auto inject = io::tolower_copy(io::get_value_with_default<std::string>(pt,"pol_vertex_inject","none"));
+    if (pol_vertex == "none" and inject == "none") return nullptr;
+    utils::check(screen_type.substr(0,8) == "gw_edmft",
+                 "{}: a stored ladder vertex polarization is only supported with the gw_edmft screening types (got "
+                 "screen_type = \"{}\"): in a cRPA downfold the ladder inside the active space would have to be removed, "
+                 "which is not implemented.", driver, screen_type);
+    utils::check(pol_vertex == "ladder" and inject == "ladder_n2",
+                 "{}: pol_vertex = \"{}\", pol_vertex_inject = \"{}\": this driver only injects a stored ladder polarization "
+                 "(pol_vertex = \"ladder\" with pol_vertex_inject = \"ladder_n2\").", driver, pol_vertex, inject);
+    auto rung = io::tolower_copy(io::get_value_with_default<std::string>(pt,"pol_vertex_rung","static"));
+    auto legs = io::tolower_copy(io::get_value_with_default<std::string>(pt,"pol_vertex_legs","bare"));
+    utils::check(rung == "static" and legs == "bare",
+                 "{}: pol_vertex_rung = \"{}\", pol_vertex_legs = \"{}\": the stored polarization this driver injects is the "
+                 "static-rung sublattice ladder with bare legs.", driver, rung, legs);
+    auto sig_mode = io::tolower_copy(io::get_value_with_default<std::string>(pt,"pol_vertex_sigma","none"));
+    utils::check(sig_mode == "none", "{}: pol_vertex_sigma = \"{}\" has no meaning here (no self-energy is evaluated).",
+                 driver, sig_mode);
+    utils::check(io::get_value_with_default<std::string>(pt,"pol_vertex_interp_file","").empty() and
+                 not io::get_value_with_default<bool>(pt,"pol_vertex_chain",false),
+                 "{}: pol_vertex_interp_file / pol_vertex_chain are not supported (the injected object is the stored "
+                 "polarization of pol_vertex_sc_restart_file).", driver);
+    auto sc = read_pol_sc(pt);
+    utils::check(sc.enabled() and not sc.restart_file.empty(),
+                 "{}: the ladder is never solved in this driver -- it injects the stored vertex polarization of a previous "
+                 "refresh. Set pol_vertex_sc_mesh (the sublattice of that refresh) and pol_vertex_sc_restart_file (its "
+                 "<prefix>.pol_sc.h5).", driver);
+    auto points_file = io::get_value_with_default<std::string>(pt,"pol_vertex_isdf_points_file","");
+    utils::check(not points_file.empty(),
+                 "{}: pol_vertex_isdf_points_file is required -- the stored polarization lives in the secondary frame of the "
+                 "refresh run's points (its <prefix>.secpts.h5, written with pol_vertex_isdf_points_dump = true).", driver);
+    auto window = io::get_value_with_default<nda::range>(pt,"pol_vertex_band_window",nda::range(0,0));
+    auto carrier = std::make_unique<solvers::vertex_t>(ft, "none", nda::range(0,0), mf->nbnd(), div_treatment);
+    carrier->set_pol_vertex(pol_vertex, io::tolower_copy(io::get_value_with_default<std::string>(pt,"pol_vertex_kernel","w0_prev")),
+                            window, io::get_value_with_default<long>(pt,"pol_vertex_isdf_rank",-1),
+                            io::get_value_with_default<double>(pt,"pol_vertex_isdf_svd_tol",1e-8),
+                            io::get_value_with_default<double>(pt,"pol_vertex_isdf_thresh",-1.0),
+                            io::get_value_with_default<double>(pt,"pol_vertex_isdf_cond_max",-1.0),
+                            io::get_value_with_default<double>(pt,"pol_vertex_isdf_distr_tol",-1.0), inject);
+    carrier->set_ladder_da(false, io::get_value_with_default<double>(pt,"ladder_head_scale",1.0), false);
+    set_fallback_keys(*carrier, pt);
+    carrier->set_ladder_legs(legs);
+    carrier->set_ladder_rung(rung, io::get_value_with_default<double>(pt,"pol_vertex_dyn_tol",1e-8),
+                             io::get_value_with_default<long>(pt,"pol_vertex_dyn_maxit",30),
+                             io::get_value_with_default<long>(pt,"pol_vertex_dyn_gmres",12),
+                             io::get_value_with_default<double>(pt,"pol_vertex_dyn_sign",-1.0));
+    vertex_debug::set(io::get_value_with_default<std::string>(pt,"vertex_debug",""));
+    carrier->set_isdf_points(points_file, false);   // never dumped here: the frame is the refresh run's
+    carrier->set_wannier_frame(io::get_value_with_default<std::string>(pt,"pol_vertex_wannier_frame","aux"));
+    carrier->set_wcache_mode(io::get_value_with_default<std::string>(pt,"pol_vertex_wcache","replicated"));
+    carrier->set_pol_sc(sc);
+    auto vertex_div_treatment = io::tolower_copy(io::get_value_with_default<std::string>(pt,"vertex_div_treatment",""));
+    if (not vertex_div_treatment.empty()) carrier->set_div_treatment(vertex_div_treatment);
+    carrier->set_bl_head_scale(io::get_value_with_default<double>(pt,"vertex_bl_head_scale",1.0));
+    // the Wannier frame of the refresh run, with the one-projector-per-run rule of the [gw] sites
+    auto vertex_wannier_file = io::get_value_with_default<std::string>(pt,"vertex_wannier_file","");
+    if (not vertex_wannier_file.empty()) {
+      if (screen_type.substr(0,8) == "gw_edmft") {
+        auto embed_file = io::get_value_with_default<std::string>(pt,"wannier_file","");
+        utils::check(embed_file == vertex_wannier_file,
+                     "{}: vertex_wannier_file = \"{}\" differs from the gw_edmft embedding wannier_file = \"{}\": one "
+                     "projector P per run is required. For a ladder window larger than the embedding projector use the "
+                     "band mode (pol_vertex_band_window without vertex_wannier_file).", driver, vertex_wannier_file, embed_file);
+      }
+      methods::projector_t proj(*mf, vertex_wannier_file, io::get_value_with_default<bool>(pt,"translate_home_cell",false));
+      carrier->set_wannier_projector(proj, io::get_value_with_default<bool>(pt,"vertex_wannier_loewdin",true));
+    }
+    set_pole_fit_scheme(pt);
+    check_vertex_requests(*carrier, pt, driver);
+    app_log(1, "  {}: the stored static-ladder vertex polarization of {} is injected into the polarization of the local "
+               "screened interaction (frame: {}).", driver, sc.restart_file, points_file);
+    return carrier;
+  }
+
   /** the in-run Sigma reference's opt-in keys: pol_vertex_sigma_dyn_ref_adaptive (false) with its threshold
    *  pol_vertex_sigma_dyn_ref_change (an input error without the flag), pol_vertex_sigma_dyn_final_full (false), and the
    *  sampled regression's eigenvalue cuts pol_vertex_sigma_dyn_fit_cut_cst / _t (1e-14). */
@@ -2732,14 +2817,33 @@ auto downfold_gloc_with_projector_from_h5(std::shared_ptr<mf::MF> mf, ptree cons
 }
 
 /**
- * Hands the crpa_qp active band range of a downfolding block (crpa_qp_band_first, crpa_qp_band_last:
- * 0-based QP band indices in energy order, inclusive) to embed_eri_t. Absent: the states with the most
- * projector weight are removed. Aborts if the keys are set with another screen_type.
+ * Hands the crpa_qp options of a downfolding block to embed_eri_t: the active band range (crpa_qp_band_first,
+ * crpa_qp_band_last: 0-based QP band indices in energy order, inclusive; absent: the states with the most
+ * projector weight are removed), crpa_qp_weighted (every state removed with its projector weight) and
+ * crpa_qp_active_wannier (file of a second projector: as many states as it has orbitals are removed, those with
+ * the most weight in it). Aborts if a key is set with another screen_type, or if more than one is set.
  */
 static void set_crpa_qp_bands_from_input(embed_eri_t &embed_eri, ptree const& pt, std::string const& screen_type,
                                          std::string const& caller) {
   auto first = io::get_value_with_default<long>(pt, "crpa_qp_band_first", -1);
   auto last = io::get_value_with_default<long>(pt, "crpa_qp_band_last", -1);
+  auto weighted = io::get_value_with_default<bool>(pt, "crpa_qp_weighted", false);
+  auto active_file = io::get_value_with_default<std::string>(pt, "crpa_qp_active_wannier", "");
+  if (!active_file.empty()) {
+    utils::check(screen_type == "crpa_qp", "{}: crpa_qp_active_wannier requires screen_type = crpa_qp, got {}.",
+                 caller, screen_type);
+    utils::check(first < 0 and last < 0 and !weighted,
+                 "{}: crpa_qp_active_wannier, crpa_qp_weighted and crpa_qp_band_first/last are exclusive.", caller);
+    embed_eri.set_crpa_qp_active_wannier(active_file);
+    return;
+  }
+  if (weighted) {
+    utils::check(screen_type == "crpa_qp", "{}: crpa_qp_weighted requires screen_type = crpa_qp, got {}.",
+                 caller, screen_type);
+    utils::check(first < 0 and last < 0, "{}: crpa_qp_weighted and crpa_qp_band_first/last are exclusive.", caller);
+    embed_eri.set_crpa_qp_weighted(true);
+    return;
+  }
   if (first < 0 and last < 0) return;
   utils::check(screen_type == "crpa_qp", "{}: crpa_qp_band_first/last require screen_type = crpa_qp, got {}.",
                caller, screen_type);
@@ -2779,6 +2883,11 @@ downfold_coulomb_impl(eri_t &eri, MBState&& mb_state, ptree const& pt,
   }
   embed_eri_t embed_eri(*mf, div_treatment, bare_div_treatment, "default");
   set_crpa_qp_bands_from_input(embed_eri, pt, screen_type, "downfold_coulomb");
+  // a stored static-ladder vertex polarization (pol_vertex = "ladder" + pol_vertex_sc_restart_file) enters the local W too;
+  // the carrier must outlive the downfold below.
+  auto pol_store_carrier = mbpt_vertex_audit::make_pol_store_carrier(mb_state.ft, mf, pt, div_treatment, screen_type,
+                                                                     "downfold_coulomb");
+  if (pol_store_carrier) embed_eri.set_pol_store_vertex(pol_store_carrier.get());
   return (output_in_tau)?
     embed_eri.compute_downfolded_coulomb_tensors<true>(
       eri, mb_state, screen_type, permut_symm, force_real, mb_state.ft, 
@@ -2847,8 +2956,16 @@ downfold_coulomb(eri_t &eri, ptree const& pt,
  *  - div_treatment: "gygi" Divergent treatment for Coulomb kernel. {choices: "ignore_g0", "gygi"}
  *  - bare_div_treatment: "gygi" Divergent treatment for the bare Coulomb kernel. {choices: "ignore_g0", "gygi"}
  *  - crpa_qp_band_first, crpa_qp_band_last: -1 With screen_type = "crpa_qp", the active states removed at
- *    every k: 0-based QP band indices in energy order, inclusive, as many as the Wannier orbitals. -1 selects
+ *    every k: 0-based QP band indices in energy order, inclusive, at least as many as the Wannier orbitals
+ *    (more: e.g. all bands of a d+p window for a d impurity on the d rows of a d+p projector). -1 selects
  *    the states with the most projector weight, which is ambiguous when the window is entangled (see the log).
+ *  - crpa_qp_weighted: false With screen_type = "crpa_qp", remove every eigenstate of G with its projector
+ *    weight p (weighted cRPA, Sasioglu et al., PRB 83, 121101(R) (2011): P_active carries p_i p_j). Exclusive
+ *    with crpa_qp_band_first/last.
+ *  - crpa_qp_active_wannier: "" With screen_type = "crpa_qp", h5 file of a second projector (same format and
+ *    k mesh as wannier_file, same number of spins as the mean field) that spans the whole active manifold: at
+ *    every k the N states with the most weight in it are removed, N = its number of orbitals. For a manifold
+ *    that is not a fixed band range at every k. Exclusive with the two options above.
  * Optional arguments used only when outdir/prefix.mbpt.h5 does not exist:
  *  - beta: "1000" Inverse temperature (a.u.)
  *  - wmax: "12.0" Frequency cutoff for the IAFT grid (a.u.)

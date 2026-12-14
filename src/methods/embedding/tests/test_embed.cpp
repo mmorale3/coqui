@@ -531,10 +531,13 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
     // crpa_qp removes, at every k, the eigenstates of the input G that form the active space. On a mean-field G
     // with the LiH window (bands 0-1, the two Wannier orbitals, a unitary C at every k), those states span exactly
     // the window, the same subspace the default crpa projects on, so U must equal the downfold_2e_crpa reference.
-    // Both selections are tested: by projector weight and by the explicit band range [0, 1].
+    // Both selections are tested: by projector weight and by the explicit band range [0, 1]. The weighted removal
+    // (crpa_qp_weighted) must agree too: the projector weight is 1 on bands 0-1 and 0 elsewhere. So must the
+    // selection by weight in a second projector file (crpa_qp_active_wannier), given the same file.
     auto& mpi = utils::make_unit_test_mpi_context();
 
-    auto downfold_crpa_qp = [&](std::shared_ptr<mf::MF> &mf, std::string wannier_file, long band_first, long band_last) {
+    auto downfold_crpa_qp = [&](std::shared_ptr<mf::MF> &mf, std::string wannier_file, long band_first, long band_last,
+                                bool weighted = false, std::string active_file = "") {
       thc_reader_t thc(mf, make_thc_reader_ptree(mf->nbnd()*20, "", "incore", "", "bdft",
                                                  1e-10, mf->ecutrho(), 1, 1024));
 
@@ -553,6 +556,8 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
       pt.put("greens_func_source", "");
       embed_eri_t embed_2e(*mf, "gygi_smallest_q");
       embed_2e.set_crpa_qp_bands(band_first, band_last);
+      embed_2e.set_crpa_qp_weighted(weighted);
+      embed_2e.set_crpa_qp_active_wannier(active_file);
       embed_2e.downfolding_crpa(thc, mb_state, pt, "crpa_qp");
       mpi->comm.barrier();
 
@@ -589,6 +594,18 @@ TEST_CASE("downfold_1e_mb_qp", "[methods][embed][df_1e]") {
       auto [outdir, prefix] = utils::utest_filename("qe_lih222_sym");
       auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
       downfold_crpa_qp(mf, outdir + "/lih_wan.h5", 0, 1);
+    }
+
+    SECTION("nosym_qe_weighted") {
+      auto [outdir, prefix] = utils::utest_filename("qe_lih222");
+      auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222"));
+      downfold_crpa_qp(mf, outdir + "/lih_wan.h5", -1, -1, true);
+    }
+
+    SECTION("sym_qe_active_file") {
+      auto [outdir, prefix] = utils::utest_filename("qe_lih222_sym");
+      auto mf = std::make_shared<mf::MF>(mf::default_MF(mpi, "qe_lih222_sym"));
+      downfold_crpa_qp(mf, outdir + "/lih_wan.h5", -1, -1, false, outdir + "/lih_wan.h5");
     }
   }
 

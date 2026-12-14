@@ -691,7 +691,22 @@ namespace methods {
         size_t dim0 = std::accumulate(O_tskPQ.shape().begin(), O_tskPQ.shape().end()-2, (size_t)1, std::multiplies<>{});
 
         auto O_iPQ_3D = nda::reshape(O_tskPQ, shape_t<3>{dim0, NP_loc, NQ_loc});
-        auto O_iab_3D = nda::reshape(O_tskab, shape_t<3>{dim0, nbnd, nbnd});
+        // The output is addressed by its own leading indices, NOT through a reshape: the callers pass a SLICE of a
+        // shared array, O(.., s_rng, k_rng, :, :), and with two spins and a k sub-range (the k-distributed overload,
+        // used by the k-space Sigma of thc_gw) that slice is not contiguous. nda::reshape checks contiguity only in
+        // debug builds; in a release build the reshaped view walked the PARENT's memory, so the blocks of spin 1
+        // landed on (spin 0, next k pool) / (spin 1, previous k pool) and the last pool of spin 1 stayed empty.
+        // One spin, or no k distribution, gave a contiguous slice and was unaffected.
+        static_assert(N == 4 or N == 5, "thc_solver_comm::aux_to_primary_impl: rank must be 4 or 5");
+        for (int d = 0; d < N-2; ++d)
+          utils::check(O_tskab.shape(d) == O_tskPQ.shape(d),
+                       "thc_solver_comm::aux_to_primary_impl: leading shape mismatch (dim {}: {} vs {})",
+                       d, O_tskab.shape(d), O_tskPQ.shape(d));
+        auto O_block = [&](size_t i) {
+          // i = (it * ns_loc + is) * nk_loc + ik
+          if constexpr (N == 4) return O_tskab(long(i / nk_loc), long(i % nk_loc), all, all);
+          else return O_tskab(long(i / (ns_loc * nk_loc)), long((i / nk_loc) % ns_loc), long(i % nk_loc), all, all);
+        };
 
         memory::array<WORK_MEM, ComplexType, 2> Ask_aQ(nbnd, NQ_loc);
 
@@ -763,7 +778,7 @@ namespace methods {
                                       std::plus<>{}, 0);
           if (dim0_comm.root()) {
             for (size_t i = 0; i < dim0; ++i) {
-              O_iab_3D(i, all, all) += scl * Oab_all_host(i, all, all);
+              O_block(i) += scl * Oab_all_host(i, all, all);
             }
           }
         } else {
@@ -773,7 +788,7 @@ namespace methods {
                                       std::plus<>{}, 0);
           if (dim0_comm.root()) {
             for (size_t i = 0; i < dim0; ++i) {
-              O_iab_3D(i, all, all) += scl * Oab_all(i, all, all);
+              O_block(i) += scl * Oab_all(i, all, all);
             }
           }
         }

@@ -322,9 +322,17 @@ namespace methods {
 
     long _crpa_qp_band_first = -1;
     long _crpa_qp_band_last = -1;
+    bool _crpa_qp_weighted = false;
+    std::string _crpa_qp_active_wannier = "";
+    // knob carrier of a stored ladder vertex polarization (not owned; nullptr = none). Attached to the scr_coulomb_t
+    // of the local / q-dependent W builders so that eval_Pi_qdep injects the same polarization as the lattice step.
+    solvers::vertex_t* _pol_store_vertex = nullptr;
 
   public:
+    void set_pol_store_vertex(solvers::vertex_t* vertex) { _pol_store_vertex = vertex; }
     void set_crpa_qp_bands(long first, long last) { _crpa_qp_band_first = first; _crpa_qp_band_last = last; }
+    void set_crpa_qp_weighted(bool weighted) { _crpa_qp_weighted = weighted; }
+    void set_crpa_qp_active_wannier(std::string file) { _crpa_qp_active_wannier = file; }
     mf::MF* MF() const { return _MF; }
     const std::string& div_treatment() const { return _div_treatment; }
 
