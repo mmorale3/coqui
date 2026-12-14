@@ -475,9 +475,9 @@ TEST_CASE("gw_line_ibz_scf", "[ibz][scf][gw_line]") {
 }
 
 /**
- * [ibz][lqsgw]: scheme lqsgw on the symmetric fixture (IBZ: H_QP at the IBZ k, rotated vectors of G_QP) vs the full mesh, 3
- * iterations. No closure in the loop, so the two meshes agree far below the scgw gate (1e-4 Ha, closure basins); the gate
- * here is 1e-8 Ha on mu and the QP gap at every iteration.
+ * [ibz][lqsgw]: scheme lqsgw on the symmetric fixture with ibz = true (H_QP at the IBZ k, rotated vectors of G_QP) vs
+ * ibz = false (the full mesh) on the SAME mean field and THC, 3 iterations: gate 1e-8 Ha on mu and the QP gap. The symmetric vs
+ * non-symmetric fixtures (separate QE runs and THC) differ by ~1e-5 Ha already at iteration 1 and are only reported.
  */
 TEST_CASE("gw_line_ibz_lqsgw", "[ibz][scf][lqsgw][gw_line]") {
   auto &mpi = *utils::make_unit_test_mpi_context();
@@ -488,8 +488,16 @@ TEST_CASE("gw_line_ibz_lqsgw", "[ibz][scf][lqsgw][gw_line]") {
     pt.put("scheme", "lqsgw");
     return pt;
   };
-  auto A = methods::gw_line::gw_line_scf<HOST_MEMORY>(*fs.thc, *fs.mf, par("ibz_lqsgw_sym"));
-  auto B = methods::gw_line::gw_line_scf<HOST_MEMORY>(*fn.thc, *fn.mf, par("ibz_lqsgw_nosym"));
+  auto A  = methods::gw_line::gw_line_scf<HOST_MEMORY>(*fs.thc, *fs.mf, par("ibz_lqsgw_sym"));
+  auto pf = par("ibz_lqsgw_sym_full");
+  pf.put("ibz", false);
+  auto B  = methods::gw_line::gw_line_scf<HOST_MEMORY>(*fs.thc, *fs.mf, pf);
+  {   // reported only: the non-symmetric fixture
+    auto N = methods::gw_line::gw_line_scf<HOST_MEMORY>(*fn.thc, *fn.mf, par("ibz_lqsgw_nosym"));
+    for (long i = 0; i < niter; ++i)
+      app_log(1, "  [ibz][lqsgw] it {}: lih222_sym (ibz) vs lih222: mu {:.12f} / {:.12f}, gap {:.10f} / {:.10f} Ha", i + 1,
+              A.history[i].mu, N.history[i].mu, A.history[i].gap, N.history[i].gap);
+  }
   REQUIRE(long(A.history.size()) == niter);
   REQUIRE(long(B.history.size()) == niter);
   double dmu = 0.0, dgap = 0.0;
@@ -499,7 +507,7 @@ TEST_CASE("gw_line_ibz_lqsgw", "[ibz][scf][lqsgw][gw_line]") {
     app_log(1, "  [ibz][lqsgw] it {}: mu {:.12f} / {:.12f}, gap {:.10f} / {:.10f} Ha", i + 1, A.history[i].mu, B.history[i].mu,
             A.history[i].gap, B.history[i].gap);
   }
-  app_log(1, "  [ibz][lqsgw] lih222_sym vs lih222 ({} ranks): max |dmu| {:.2e} Ha, max |dgap| {:.2e} Ha", mpi.comm.size(), dmu, dgap);
+  app_log(1, "  [ibz][lqsgw] lih222_sym ibz vs full mesh ({} ranks): max |dmu| {:.2e} Ha, max |dgap| {:.2e} Ha", mpi.comm.size(), dmu, dgap);
   REQUIRE(dmu <= 1e-8);
   REQUIRE(dgap <= 1e-8);
 }
