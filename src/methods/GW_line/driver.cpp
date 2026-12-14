@@ -2311,6 +2311,12 @@ template <MEMORY_SPACE MEM> gw_line_result_t gw_line_scf_impl(methods::thc_reade
                    "gw_line lqsgw: the Sigma bases reach mu (particle gap {:.3e}, hole gap {:.3e} Ha <= lqsgw_pole_tol {:.1e}): "
                    "gapped systems only; use beta > 0 for metals",
                    bp->gap[1], bh->gap[0], prm.lqsgw_pole_tol);
+      {   // node floor: S0, S1 extrapolate the nodal fits to the vertex; reliable when the lowest node <~ (Sigma-basis gap) / 20
+        const double zfloor = nda::min_element(nda::abs(zeta)), gmin = std::min(bp->gap[1], bh->gap[0]);
+        if (zfloor > gmin / 20.0)
+          app_log(1, "  WARNING gw_line lqsgw: lowest fermionic node |zeta - mu| = {:.3e} Ha > (Sigma-basis gap {:.3e} Ha) / 20: Sigma_c(mu) and its "
+                      "slope are extrapolated from too far out; lower node_tmin", zfloor, gmin);
+      }
       auto lq = lqsgw_step(comm, Hrel, Sp_new, Sh_new, k_rows, prm.sigma_kdist, zeta, *bp, *bh, prm.lqsgw_pole_tol);
       const bool first = (st.iter == 0);
       const double mu_s = st.mu;
@@ -2321,7 +2327,7 @@ template <MEMORY_SPACE MEM> gw_line_result_t gw_line_scf_impl(methods::thc_reade
           for (long j = 0; j < nb; ++j) {
             const ComplexType h = lq.Hrel_qp(ik, i, j) + (i == j ? mu_s : 0.0);   // absolute
             Hnew(ik, i, j)      = first ? h : prm.mixing * h + (1.0 - prm.mixing) * st.H_qp(ik, i, j);
-            dH                  = std::max(dH, std::abs(Hnew(ik, i, j) - st.H_qp(ik, i, j)));
+            dH                  = std::max(dH, std::abs(h - st.H_qp(ik, i, j)));   // unmixed residual (same meaning as evgw)
           }
       double dS = 0.0;
       if (st.have_sigma) {

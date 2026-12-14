@@ -117,16 +117,13 @@ inline lqsgw_k_t lqsgw_kpoint(nda::array<ComplexType, 2> const &Hrel, nda::array
   utils::check(r.zinv_min > 0.0, "gw_line lqsgw: Z^-1 = 1 - dSigma/dw is not positive definite at k = {} (min eigenvalue {:.3e})",
                k, r.zinv_min);
   r.z_max = 1.0 / r.zinv_min;
-  nda::matrix<ComplexType> Zh(nb, nb), Zf(nb, nb);   // Z^1/2, Z
-  Zh() = ComplexType(0.0);
-  Zf() = ComplexType(0.0);
-  for (long p = 0; p < nb; ++p)
-    for (long q = 0; q < nb; ++q)
-      for (long n = 0; n < nb; ++n) {
-        const ComplexType u = Uz(p, n) * std::conj(Uz(q, n));
-        Zh(p, q) += u / std::sqrt(lz(n));
-        Zf(p, q) += u / lz(n);
-      }
+  // Z^1/2 = U diag(lz^-1/2) U^dag, Z = U diag(lz^-1) U^dag (gemm)
+  nda::matrix<ComplexType> Uh(Uz), Uf(Uz);
+  for (long n = 0; n < nb; ++n) {
+    Uh(nda::range::all, n) *= 1.0 / std::sqrt(lz(n));
+    Uf(nda::range::all, n) *= 1.0 / lz(n);
+  }
+  nda::matrix<ComplexType> Zh = Uh * nda::dagger(Uz), Zf = Uf * nda::dagger(Uz);
   nda::array<ComplexType, 2> K(nb, nb);
   for (long p = 0; p < nb; ++p)
     for (long q = 0; q < nb; ++q) K(p, q) = Hrel(p, q) + r.S0(p, q);
@@ -136,10 +133,10 @@ inline lqsgw_k_t lqsgw_kpoint(nda::array<ComplexType, 2> const &Hrel, nda::array
   auto [eq, Vq] = nda::linalg::eigenelements(nda::matrix<ComplexType>(r.Hrel_qp));
   r.eqp = nda::array<double, 1>(eq);
   r.zqp = nda::array<double, 1>(nb);
+  nda::matrix<ComplexType> ZV = Zf * Vq;   // z_n = <v_n|Z|v_n>
   for (long n = 0; n < nb; ++n) {
     ComplexType z = 0.0;
-    for (long p = 0; p < nb; ++p)
-      for (long q = 0; q < nb; ++q) z += std::conj(Vq(p, n)) * Zf(p, q) * Vq(q, n);
+    for (long p = 0; p < nb; ++p) z += std::conj(Vq(p, n)) * ZV(p, n);
     r.zqp(n) = std::real(z);
   }
   return r;

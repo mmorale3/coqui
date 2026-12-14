@@ -127,7 +127,7 @@
  *                       = S0 and dSigma_c/dw|mu = S1 exactly at the vertex of the line; K = H0 + F - mu + S0, Z^-1 = 1 - S1,
  *                       H_QP = Z^1/2 K Z^1/2 + mu (the form of SCF/qp/linearized_qp.hpp, here at T = 0 on the real axis),
  *                       mixed linearly (mixing); G_QP = Lehmann poles of H_QP (full KS-basis vectors), mu = QP mid-gap,
- *                       F = F[D_QP]; converged when max|dH_QP| < conv_thr. lqsgw_pole_tol (Ha, default 1e-4): a Sigma_c basis
+ *                       F = F[D_QP]; converged when max|dH_QP| < conv_thr (unmixed: |H_QP[Sigma] - H_QP,prev|, as evgw). lqsgw_pole_tol (Ha, default 1e-4): a Sigma_c basis
  *                       pole closer to mu is an error (metals: use the finite-T line). Checkpoint scf_line/iter<N>/{H_qp,
  *                       Z_qp}; history dE_qp = max|dH_QP|.
  *   coarse = { niter = 0, eps = 1e-8, K = 16, nodes_per_ray = 80, time_eps = coarse.eps }   perf 7.2 multilevel schedule: iterations

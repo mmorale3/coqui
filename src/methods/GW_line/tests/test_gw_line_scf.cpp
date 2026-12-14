@@ -3502,3 +3502,53 @@ TEST_CASE("gw_line_scf_lqsgw", "[gw_line][scf][lqsgw]") {
   }
   for (auto const &f : {fa, fb}) remove_file(comm, f + ".gw_line.h5");
 }
+
+/**
+ * lqsgw: S0 = Sigma_c(mu), S1 = dSigma_c/dw(mu) from the sector fits (the production path) vs (a) the exact poles of a
+ * synthetic nodal Sigma (LiH-like scales: 5 bands, 120 poles with |E| in [0.08, 4] Ha, rank-1 residues) and (b) the closure's
+ * upfolded form (closure_k: moments K = 24, wp = 0.11 -> d, W). Gates: the fits at the fit tolerance (1e-7 Ha), the closure
+ * at its own tolerance (1e-5 Ha; the closure is not used by lqsgw, this documents why: its vertex values are ~100x noisier).
+ */
+TEST_CASE("gw_line_lqsgw_closure", "[gw_line][lqsgw]") {
+  using namespace methods::gw_line;
+  const long nb = 5, npk = 120;
+  const double theta = 20.0 * std::numbers::pi / 180.0, lam = 6.0, eps = 1e-10;
+  std::mt19937 gen(4242);
+  std::uniform_real_distribution<double> U(-1.0, 1.0);
+  auto zeta     = numerics::line_dlr::dense_nodes(theta, 1e-3, 60.0, 120);
+  const long nz = zeta.size();
+  nda::array<ComplexType, 3> Sp(nz, nb, nb), Sh(nz, nb, nb), g(npk, nb, nb);
+  nda::array<double, 1> w(npk);
+  Sp() = ComplexType(0.0);
+  Sh() = ComplexType(0.0);
+  for (long l = 0; l < npk; ++l) {
+    w(l) = (l % 2 == 0 ? 1.0 : -1.0) * (0.08 + 3.92 * std::pow(0.5 * (1.0 + U(gen)), 2));
+    std::vector<ComplexType> b(nb);
+    for (auto &x : b) x = 0.15 * std::sqrt(8.0 / double(npk)) * ComplexType(U(gen), U(gen));
+    for (long i = 0; i < nb; ++i)
+      for (long j = 0; j < nb; ++j) g(l, i, j) = b[i] * std::conj(b[j]);
+    auto &S = (w(l) > 0.0) ? Sp : Sh;
+    for (long iz = 0; iz < nz; ++iz) S(iz, nda::ellipsis{}) += g(l, nda::ellipsis{}) / (zeta(iz) - w(l));
+  }
+  nda::array<ComplexType, 2> H(nb, nb);
+  H() = ComplexType(0.0);
+  for (long i = 0; i < nb; ++i) H(i, i) = (i < 2 ? -0.2 : 0.2) + 0.05 * i;
+  line_basis_t bp(theta, lam, eps, lam, 0.02, -1.0, 60.0), bh(theta, lam, eps, 0.02, lam, -1.0, 60.0);
+  auto sp = fit_sigma_sectors(bp, bh, zeta, Sp, Sh);
+  auto rx = lqsgw_kpoint(H, w, g, 1e-4, 0);         // exact
+  auto rf = lqsgw_kpoint(H, sp.w, sp.g, 1e-4, 0);   // sector fits (lqsgw)
+  closure_params_t pp;
+  auto ck       = closure_k(H, sp, pp, 0);
+  auto [dc, gc] = lqsgw_upfold_residues(ck.d, ck.W);
+  auto rc       = lqsgw_kpoint(H, dc, gc, 1e-4, 0);   // closure upfold
+  auto mx = [](auto const &A, auto const &B) { return nda::max_element(nda::abs(A - B)); };
+  const double f0 = mx(rf.S0, rx.S0), f1 = mx(rf.S1, rx.S1), c0 = mx(rc.S0, rx.S0), c1 = mx(rc.S1, rx.S1);
+  app_log(1, "[lqsgw closure] max|S0| {:.3e}, max|S1| {:.3e} | sector fits: dS0 {:.2e}, dS1 {:.2e} | closure (K {}, {} poles): dS0 {:.2e}, "
+             "dS1 {:.2e} | H_QP: fits {:.2e}, closure {:.2e}",
+          nda::max_element(nda::abs(rx.S0)), nda::max_element(nda::abs(rx.S1)), f0, f1, pp.K, ck.d.size(), c0, c1,
+          mx(rf.Hrel_qp, rx.Hrel_qp), mx(rc.Hrel_qp, rx.Hrel_qp));
+  REQUIRE(f0 < 1e-7);
+  REQUIRE(f1 < 1e-7);
+  CHECK(c0 < 1e-5);
+  CHECK(c1 < 1e-5);
+}
