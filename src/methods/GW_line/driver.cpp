@@ -76,6 +76,7 @@
 #include "methods/GW_line/k_dist.hpp"
 #include "methods/GW_line/scf_mixing.hpp"
 #include "methods/GW_line/warm_start.hpp"
+#include "methods/GW_line/lqsgw.hpp"
 #include "methods/GW_line/thermal.hpp"
 #include "methods/GW_line/hybrid.hpp"
 #include "methods/GW_line/driver.hpp"
@@ -301,8 +302,10 @@ gw_line_params_t gw_line_params_t::from_ptree(ptree const &pt) {
   io::tolower(p.ev_conv);
   utils::check(p.ev_conv == "all" or p.ev_conv == "window", "gw_line: ev_conv must be \"all\" or \"window\" (got \"{}\")", p.ev_conv);
   p.ev_conv_zmin = io::get_value_with_default<double>(pt, "ev_conv_zmin", p.ev_conv_zmin);
-  utils::check(p.scheme == "scgw" or p.scheme == "scgw0" or p.scheme == "evgw" or p.scheme == "evgw0",
-               "gw_line: scheme must be \"scgw\", \"scgw0\", \"evgw\" or \"evgw0\" (got \"{}\")", p.scheme);
+  utils::check(p.scheme == "scgw" or p.scheme == "scgw0" or p.scheme == "evgw" or p.scheme == "evgw0" or p.scheme == "lqsgw",
+               "gw_line: scheme must be \"scgw\", \"scgw0\", \"evgw\", \"evgw0\" or \"lqsgw\" (got \"{}\")", p.scheme);
+  p.lqsgw_pole_tol = io::get_value_with_default<double>(pt, "lqsgw_pole_tol", p.lqsgw_pole_tol);
+  utils::check(p.lqsgw_pole_tol > 0.0, "gw_line: lqsgw_pole_tol must be > 0");
   p.coarse_niter         = io::get_value_with_default<long>(pt, "coarse.niter", p.coarse_niter);
   p.coarse_eps           = io::get_value_with_default<double>(pt, "coarse.eps", p.coarse_eps);
   p.coarse_K             = io::get_value_with_default<long>(pt, "coarse.K", p.coarse_K);
@@ -422,7 +425,9 @@ void gw_line_params_t::log() const {
     app_log(1, "    scheme: {}{}", scheme,
             scheme == "scgw0"   ? " (W frozen at iteration 1 = RPA@KS; G self-consistent)"
             : scheme == "evgw0" ? " (KS vectors + QP energies; W frozen at iteration 1 = RPA@KS)"
+            : scheme == "lqsgw" ? " (H_QP = Z^1/2 (H0 + F - mu + Sigma_c(mu)) Z^1/2 + mu, Z^-1 = 1 - dSigma_c/dw at mu; W from G_QP)"
                                 : " (KS vectors + QP energies; W from the QP G every iteration)");
+  if (scheme == "lqsgw") app_log(1, "    lqsgw_pole_tol: {:.1e} Ha", lqsgw_pole_tol);
   if ((scheme == "evgw" or scheme == "evgw0") and ev_window > 0.0)
     app_log(1, "    ev_window: {:.4f} Ha (bands outside: scissor shift of the nearest in-window band)", ev_window);
   if ((scheme == "evgw" or scheme == "evgw0") and ev_conv == "window")
@@ -884,6 +889,8 @@ struct state_t {
   bool have_stau = false;      ///< S8b.3 hybrid: the mixed tau-leg nodal Sigma (hybrid.hpp), k-distributed like Sig_p
   nda::array<ComplexType, 4> Stau_p, Stau_h;
   nda::array<double, 2> E_qp, Z_qp;   ///< D2 evgw*: QP energies (absolute, Ha; KS band order) and weights (empty otherwise)
+                                      ///< lqsgw: Z_qp = <v|Z|v> of the H_QP eigenvectors (ascending energies)
+  nda::array<ComplexType, 3> H_qp;    ///< lqsgw: H_QP (absolute, Ha; KS basis, (nk, nb, nb)); empty otherwise
 };
 
 /// S9a: the head data of one iteration (scf_line/iter<N>/head/, see driver.hpp)
@@ -1012,6 +1019,10 @@ void write_state(boost::mpi3::communicator &comm, std::string const &file, state
       nda::h5_write(it, "E_qp", st.E_qp, false);
       nda::h5_write(it, "Z_qp", st.Z_qp, false);
     }
+    if (st.H_qp.size() > 0) {   // lqsgw
+      nda::h5_write(it, "H_qp", st.H_qp, false);
+      if (st.Z_qp.size() > 0 and st.E_qp.size() == 0) nda::h5_write(it, "Z_qp", st.Z_qp, false);
+    }
     write_poles(it, st.poles);
     if (rec != nullptr) write_history(it, *rec);
     if (head != nullptr) write_head(it, *head);
@@ -1097,6 +1108,10 @@ state_t read_state(boost::mpi3::communicator &comm, std::string const &file, lon
       nda::h5_read(it, "E_qp", st.E_qp);
       nda::h5_read(it, "Z_qp", st.Z_qp);
     }
+    if (it.has_dataset("H_qp")) {   // lqsgw
+      nda::h5_read(it, "H_qp", st.H_qp);
+      if (it.has_dataset("Z_qp")) nda::h5_read(it, "Z_qp", st.Z_qp);
+    }
     utils::check(st.F.extent(0) == nk and st.F.extent(1) == nb, "gw_line restart: F shape mismatch");
     nhist = st.iter;
     hist  = nda::array<double, 2>(nhist, NHIST);
@@ -1128,6 +1143,7 @@ state_t read_state(boost::mpi3::communicator &comm, std::string const &file, lon
   bcast_array(comm, st.F_cl);
   bcast_array(comm, st.E_qp);   // D2
   bcast_array(comm, st.Z_qp);
+  bcast_array(comm, st.H_qp);   // lqsgw
   if (st.have_sigma and kd != nullptr) {   // k-distributed: every rank receives the rows of its k only
     st.Sig_p = kd_scatter_full(comm, *kd, st.Sig_p);
     st.Sig_h = kd_scatter_full(comm, *kd, st.Sig_h);
@@ -1941,6 +1957,13 @@ template <MEMORY_SPACE MEM> gw_line_result_t gw_line_scf_impl(methods::thc_reade
   head_out_t hout0;
   pole_data_t p0;
   if (w_frozen) p0 = pole_data_t::from_ks(eig, mu0);
+  const bool lq_scheme = (prm.scheme == "lqsgw");
+  if (lq_scheme and st.H_qp.size() == 0) {   // iteration 0: H_QP = diag(e_KS) (G_QP = the KS poles of the start)
+    st.H_qp = nda::array<ComplexType, 3>(nk, nb, nb);
+    st.H_qp() = ComplexType(0.0);
+    for (long ik = 0; ik < nk; ++ik)
+      for (long n = 0; n < nb; ++n) st.H_qp(ik, n, n) = eig(ik, n);
+  }
   if (ev_scheme and st.E_qp.size() == 0) {   // iteration 0: KS energies, Z = 1
     st.E_qp = nda::array<double, 2>(nk, nb);
     st.Z_qp = nda::array<double, 2>(nk, nb);
@@ -2277,6 +2300,118 @@ template <MEMORY_SPACE MEM> gw_line_result_t gw_line_scf_impl(methods::thc_reade
       res.start_time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       app_log(1, "  qp_diag start pass: {:.1f} s (Pi {:.1f}s W {:.1f}s Sigma {:.1f}s)", res.start_time, tPi, tW,
               Timer.elapsed("phase_Sigma") - e0);
+      continue;
+    }
+    if (lq_scheme) {   // lqsgw: H_QP linearized at mu from the sector fits of Sigma[G_QP, W] (lqsgw.hpp); no closure, no Sigma mixing
+      nda::array<ComplexType, 3> Hrel(nk, nb, nb);   // H0 + F - mu at the mu of this iteration's Sigma (the vertex of the line)
+      for (long ik = 0; ik < nk; ++ik)
+        for (long i = 0; i < nb; ++i)
+          for (long j = 0; j < nb; ++j) Hrel(ik, i, j) = H0(ik, i, j) + st.F(ik, i, j) - (i == j ? st.mu : 0.0);
+      utils::check(std::min(bp->gap[1], bh->gap[0]) > prm.lqsgw_pole_tol,
+                   "gw_line lqsgw: the Sigma bases reach mu (particle gap {:.3e}, hole gap {:.3e} Ha <= lqsgw_pole_tol {:.1e}): "
+                   "gapped systems only; use beta > 0 for metals",
+                   bp->gap[1], bh->gap[0], prm.lqsgw_pole_tol);
+      auto lq = lqsgw_step(comm, Hrel, Sp_new, Sh_new, k_rows, prm.sigma_kdist, zeta, *bp, *bh, prm.lqsgw_pole_tol);
+      const bool first = (st.iter == 0);
+      const double mu_s = st.mu;
+      double dH = 0.0;
+      nda::array<ComplexType, 3> Hnew(nk, nb, nb);
+      for (long ik = 0; ik < nk; ++ik)
+        for (long i = 0; i < nb; ++i)
+          for (long j = 0; j < nb; ++j) {
+            const ComplexType h = lq.Hrel_qp(ik, i, j) + (i == j ? mu_s : 0.0);   // absolute
+            Hnew(ik, i, j)      = first ? h : prm.mixing * h + (1.0 - prm.mixing) * st.H_qp(ik, i, j);
+            dH                  = std::max(dH, std::abs(Hnew(ik, i, j) - st.H_qp(ik, i, j)));
+          }
+      double dS = 0.0;
+      if (st.have_sigma) {
+        for (long a = 0; a < Sp_new.size(); ++a)
+          dS = std::max(dS, std::abs(Sp_new.data()[a] + Sh_new.data()[a] - st.Sig_p.data()[a] - st.Sig_h.data()[a]));
+        if (prm.sigma_kdist) dS = comm.all_reduce_value(dS, boost::mpi3::max<>{});
+      }
+      st.Sig_p      = Sp_new;
+      st.Sig_h      = Sh_new;
+      st.have_sigma = true;
+      st.H_qp       = Hnew;
+      st.Z_qp       = lq.zqp;
+      st.E_qp       = nda::array<double, 2>();   // lqsgw keeps H_QP, not diagonal QP energies
+      // mu: T = 0 insulator filter on the eigenvalues of H_QP (KS band count nocc per k), then the Lehmann G_QP about it
+      nda::array<double, 2> Eq(nk, nb);
+      for (long ik = 0; ik < nk; ++ik) {
+        auto ev = nda::linalg::eigenvalues(nda::matrix<ComplexType>(st.H_qp(ik, nda::range::all, nda::range::all)));
+        for (long n = 0; n < nb; ++n) Eq(ik, n) = ev(n);
+      }
+      double hq = -1e300, lq_ = 1e300;
+      for (long ik = 0; ik < nk; ++ik) {
+        hq  = std::max(hq, Eq(ik, nocc - 1));
+        lq_ = std::min(lq_, Eq(ik, nocc));
+      }
+      utils::check(lq_ > hq, "gw_line lqsgw: H_QP has no gap at iteration {} (homo {:.6f} >= lumo {:.6f} Ha): gapped systems only; "
+                   "use beta > 0 for metals", st.iter + 1, hq, lq_);
+      st.mu       = 0.5 * (hq + lq_);
+      st.mu_sigma = mu_s;
+      st.dmu      = st.mu - mu_s;
+      st.e_homo   = hq - st.mu;   // update_bases of the next iteration reads the QP gap
+      st.e_lumo   = lq_ - st.mu;
+      st.poles    = pole_data_t::from_hamiltonian(st.H_qp, st.mu);
+      st.F_cl     = st.F;   // the F this H_QP was built with (spectra use H0 + F_cl + Sigma_c)
+      {
+        auto D = density_of(st.poles);
+        static_F(D, st.F);
+        if (hf_div) exchange_head_correction(st.F, D, madelung);
+      }
+      Timer.stop("phase_Sigma");
+      const double tS = Timer.elapsed("phase_Sigma") - e0;
+      double zmin_edge = 1.0;
+      for (long ik = 0; ik < nk; ++ik)
+        for (long n : {nocc - 1, nocc}) zmin_edge = std::min(zmin_edge, lq.zqp(ik, n));
+      st.iter += 1;
+      gw_line_iter_t rec;
+      rec.iter          = st.iter;
+      rec.dSigma        = dS;
+      rec.mu            = st.mu;
+      rec.dmu           = st.dmu;
+      rec.gap           = st.e_lumo - st.e_homo;
+      rec.e_homo        = st.e_homo;
+      rec.e_lumo        = st.e_lumo;
+      rec.nelec         = nelec;
+      rec.nelec_lehmann = nelec;
+      rec.N_mu          = nelec;
+      rec.bos_gap       = BB.gap;
+      rec.sigma_gap_p   = bp->gap[1];
+      rec.sigma_gap_h   = bh->gap[0];
+      rec.time_grid     = prm.time_grid;
+      rec.nt_pi_p       = pi_p->size();
+      rec.nt_pi_h       = pi_h->size();
+      rec.nt_sig_p      = sig_p->size();
+      rec.nt_sig_h      = sig_h->size();
+      rec.g_repr        = "lehmann";   // eigenpairs of H_QP (factorized Lehmann form)
+      pole_counts(st.poles, rec.ng_min, rec.ng_max, rec.g_emin);
+      rec.dE_qp     = dH;
+      rec.dE_qp_win = dH;
+      rec.resid     = dH;
+      rec.mix       = first ? std::string("none") : std::string("linear");
+      rec.level     = cur_level;
+      rec.time      = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      res.history.push_back(rec);
+      app_log(1, "iter {:3d} (lqsgw): max|dH_QP| {:.3e} Ha  mu {:.6f} (dmu {:+.4f} eV)  QP gap {:.4f} eV  dSigma {:.2e}  Z_qp(edges) "
+                 "min {:.3f}  Z max {:.3f}  |Sigma basis pole| min {:.3e}  anti-Herm(S0,S1) {:.1e}  [Pi {:.1f}s W {:.1f}s Sigma+QP "
+                 "{:.1f}s total {:.1f}s]",
+              rec.iter, dH, rec.mu, rec.dmu * HA_EV, rec.gap * HA_EV, dS, zmin_edge, lq.z_max, lq.wmin, lq.antiherm, tPi, tW, tS,
+              rec.time);
+      if (st.iter == 1) {
+        hout_first      = hout;
+        have_hout_first = true;
+      }
+      Timer.start("checkpoint");
+      write_state(comm, chk, st, &rec, kdp, sig_all, &hout);
+      Timer.stop("checkpoint");
+      Timer.stop("iteration");
+      if (rec.iter > 1 and dH < prm.conv_thr) {
+        converged = true;
+        app_log(1, "  converged: max|dH_QP| = {:.2e} < conv_thr = {:.1e}", dH, prm.conv_thr);
+        break;
+      }
       continue;
     }
     if (ev_scheme) {   // D2 evgw / evgw0: diagonal QP energies from Sigma[G_QP, W], mixing, KS vectors + QP energies; no closure
@@ -2668,7 +2803,9 @@ template <MEMORY_SPACE MEM> gw_line_result_t gw_line_scf_impl(methods::thc_reade
   }
   if (ev_scheme and not converged and not res.history.empty() and res.history.back().iter > 1)   // D2
     converged = (prm.ev_conv == "window" ? res.history.back().dE_qp_win : res.history.back().dE_qp) < prm.conv_thr;
-  if (not ev_scheme and not converged and not res.history.empty() and res.history.back().iter > 1 and
+  if (lq_scheme and not converged and not res.history.empty() and res.history.back().iter > 1)   // lqsgw: max|dH_QP|
+    converged = res.history.back().dE_qp < prm.conv_thr;
+  if (not ev_scheme and not lq_scheme and not converged and not res.history.empty() and res.history.back().iter > 1 and
       res.history.back().dSigma < prm.conv_thr) {
     auto const &h = res.history.back();
     converged     = (h.mix != "none" or (h.resid == 0.0 and h.dSigma > 0.0)) and

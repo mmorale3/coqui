@@ -122,6 +122,14 @@
  *                       history dE_qp / dE_qp_win). Checkpoint scf_line/iter<N>/{E_qp, Z_qp} (absolute Ha). Non-scgw schemes: T = 0,
  *                       start = "ks", no coarse levels; the spectra use the last Sigma with F_closure = F[D_KS].
  *                       Python oracle: cayley.line.driver.LineSCGW(scheme = ...).
+ *                       "lqsgw" (T = 0, gapped systems): linearized quasiparticle self-consistent GW (lqsgw.hpp). Every
+ *                       iteration: Pi -> W from G_QP, Sigma_c at the nodes, sector fits (real poles, no closure) -> Sigma_c(mu)
+ *                       = S0 and dSigma_c/dw|mu = S1 exactly at the vertex of the line; K = H0 + F - mu + S0, Z^-1 = 1 - S1,
+ *                       H_QP = Z^1/2 K Z^1/2 + mu (the form of SCF/qp/linearized_qp.hpp, here at T = 0 on the real axis),
+ *                       mixed linearly (mixing); G_QP = Lehmann poles of H_QP (full KS-basis vectors), mu = QP mid-gap,
+ *                       F = F[D_QP]; converged when max|dH_QP| < conv_thr. lqsgw_pole_tol (Ha, default 1e-4): a Sigma_c basis
+ *                       pole closer to mu is an error (metals: use the finite-T line). Checkpoint scf_line/iter<N>/{H_qp,
+ *                       Z_qp}; history dE_qp = max|dH_QP|.
  *   coarse = { niter = 0, eps = 1e-8, K = 16, nodes_per_ray = 80, time_eps = coarse.eps }   perf 7.2 multilevel schedule: iterations
  *                       1..niter at these settings (bases, closure, fermionic nodes, time grids), then the production ones;
  *                       the Sigma of the coarse level is dropped at the switch (the first production iteration takes Sigma[G]
@@ -281,7 +289,8 @@ struct gw_line_params_t {
   std::string start = "ks";              ///< perf 7.2: initial G "ks" | "qp_diag" | "qp_file"
   std::string start_file, start_dataset; ///< perf 7.2: QP energies for start = "qp_file"
   double start_eta = 1e-3;               ///< perf 7.2: unused since D2 (the diagonal QP equation is solved exactly at eta = 0)
-  std::string scheme = "scgw";           ///< D2: "scgw" | "scgw0" (W frozen at iteration 1) | "evgw" | "evgw0" (driver.hpp doc)
+  std::string scheme = "scgw";           ///< D2: "scgw" | "scgw0" (W frozen at iteration 1) | "evgw" | "evgw0" | "lqsgw" (driver.hpp doc)
+  double lqsgw_pole_tol = 1e-4;          ///< lqsgw: abort if a Sigma_c basis pole lies within lqsgw_pole_tol (Ha) of mu
   double ev_window = 0.0;                ///< D2: evgw*: bands with |e_KS - mu0| > ev_window (Ha) get a scissor shift; <= 0: all bands
   std::string ev_conv = "all";           ///< evgw* convergence metric: "all" (max|dE_QP|, all bands) | "window" (driver.hpp doc)
   double ev_conv_zmin = 0.5;             ///< "window": only states with Z > ev_conv_zmin (this and the previous iteration)

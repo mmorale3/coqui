@@ -87,6 +87,7 @@
 #include "methods/ERI/eri_utils.hpp"
 #include "methods/ERI/thc_reader_t.hpp"
 #include "methods/GW_line/driver.hpp"
+#include "methods/GW_line/lqsgw.hpp"
 #include "methods/GW_line/spectra.hpp"
 #include "numerics/line_dlr/line_basis.hpp"
 #include "numerics/line_dlr/bosonic_basis.hpp"
@@ -3373,4 +3374,128 @@ TEST_CASE("gw_line_spectra_multiscale", "[gw_line][scf][spectra_ms]") {
     REQUIRE(std::abs(r.m0(ie) - m0r(ie)) < 1e-6);
     REQUIRE(std::abs(r.m1(ie) - m1r(ie)) < 1e-6);
   }
+}
+
+namespace {
+/// lqsgw: a complex dataset of scf_line/iter<it> (root reads, broadcast)
+nda::array<ComplexType, 3> read_iter_cplx3(boost::mpi3::communicator &comm, std::string const &file, long it, std::string const &ds) {
+  nda::array<ComplexType, 3> A;
+  if (comm.root()) {
+    h5::file f(file, 'r');
+    h5::group g(f);
+    auto gi = g.open_group("scf_line/iter" + std::to_string(it));
+    nda::h5_read(gi, ds, A);
+  }
+  std::array<long, 3> shp{};
+  if (comm.root()) shp = A.shape();
+  comm.broadcast_n(shp.data(), 3, 0);
+  if (not comm.root()) A.resize(shp);
+  if (A.size() > 0) comm.broadcast_n(A.data(), A.size(), 0);
+  return A;
+}
+} // namespace
+
+/**
+ * lqsgw kernel (lqsgw.hpp) on a synthetic real-pole self-energy Sigma(w) = sum_l g_l / (w - w_l) (g_l >= 0 rank 1):
+ * S0, S1 vs Sigma(0) and a central difference of Sigma; no poles -> H_QP - mu = Hrel; Z^-1 >= 1 -> 0 < Z_qp <= 1;
+ * H_QP Hermitian; the upfolded-form helper reproduces the same S0, S1.
+ */
+TEST_CASE("gw_line_lqsgw_kernel", "[gw_line][lqsgw]") {
+  const long nb = 5, np = 8;
+  std::mt19937 rng(7);
+  std::normal_distribution<double> nd(0.0, 1.0);
+  nda::array<ComplexType, 2> H(nb, nb);
+  for (long i = 0; i < nb; ++i)
+    for (long j = 0; j <= i; ++j) {
+      H(i, j) = ComplexType(nd(rng), i == j ? 0.0 : nd(rng));
+      H(j, i) = std::conj(H(i, j));
+    }
+  nda::array<double, 1> w(np);
+  nda::array<ComplexType, 2> Wc(nb, np);
+  nda::array<ComplexType, 3> g(np, nb, nb);
+  for (long l = 0; l < np; ++l) {
+    w(l) = (l % 2 == 0 ? 1.0 : -1.0) * (0.2 + 0.3 * l);
+    for (long p = 0; p < nb; ++p) Wc(p, l) = 0.3 * ComplexType(nd(rng), nd(rng));
+    for (long p = 0; p < nb; ++p)
+      for (long q = 0; q < nb; ++q) g(l, p, q) = Wc(p, l) * std::conj(Wc(q, l));
+  }
+  auto sigma = [&](double x) {
+    nda::array<ComplexType, 2> S(nb, nb);
+    S() = 0.0;
+    for (long l = 0; l < np; ++l) S += g(l, nda::ellipsis{}) / (x - w(l));
+    return S;
+  };
+  auto r        = methods::gw_line::lqsgw_kpoint(H, w, g, 1e-4, 0);
+  const double h = 1e-5;
+  auto dS       = nda::array<ComplexType, 2>((sigma(h) - sigma(-h)) / (2.0 * h));
+  REQUIRE(nda::max_element(nda::abs(r.S0 - sigma(0.0))) < 1e-13);
+  REQUIRE(nda::max_element(nda::abs(r.S1 - dS)) < 1e-8);
+  REQUIRE(r.antiherm < 1e-14);
+  REQUIRE(r.zinv_min >= 1.0 - 1e-13);   // S1 <= 0 for positive residues
+  for (long n = 0; n < nb; ++n) REQUIRE((r.zqp(n) > 0.0 and r.zqp(n) <= 1.0 + 1e-13));
+  for (long i = 0; i < nb; ++i)
+    for (long j = 0; j < nb; ++j) REQUIRE(std::abs(r.Hrel_qp(i, j) - std::conj(r.Hrel_qp(j, i))) < 1e-14);
+  // Z^-1/2 H_QP Z^-1/2 = K: check through the eigenvalues of H_QP vs the generalized problem K v = e Z^-1 v
+  {
+    nda::matrix<ComplexType> K(nb, nb), Zi(nb, nb);
+    for (long i = 0; i < nb; ++i)
+      for (long j = 0; j < nb; ++j) {
+        K(i, j)  = H(i, j) + r.S0(i, j);
+        Zi(i, j) = (i == j ? 1.0 : 0.0) - r.S1(i, j);
+      }
+    auto ev = nda::linalg::eigenvalues(K, Zi);
+    for (long n = 0; n < nb; ++n) REQUIRE(std::abs(ev(n) - r.eqp(n)) < 1e-12);
+  }
+  auto [d2, g2] = methods::gw_line::lqsgw_upfold_residues(w, Wc);
+  auto r2       = methods::gw_line::lqsgw_kpoint(H, d2, g2, 1e-4, 0);
+  REQUIRE(nda::max_element(nda::abs(r2.Hrel_qp - r.Hrel_qp)) < 1e-14);
+  // no poles: H_QP - mu = Hrel
+  auto r0 = methods::gw_line::lqsgw_kpoint(H, nda::array<double, 1>(0), nda::array<ComplexType, 3>(0, nb, nb), 1e-4, 0);
+  REQUIRE(nda::max_element(nda::abs(r0.Hrel_qp - H)) < 1e-14);
+  for (long n = 0; n < nb; ++n) REQUIRE(std::abs(r0.zqp(n) - 1.0) < 1e-14);
+}
+
+/**
+ * lqsgw end-to-end on lih222 (scheme_params settings): iteration 1 has the KS G (mu, gap of iteration 0's poles = KS);
+ * H_QP Hermitian, the QP gap stays open, max|dH_QP| falls; restart (2 + 1) = 3 iterations bitwise (H_QP, mu, gap).
+ * Reference numbers are pinned once validated against the Matsubara LQSGW (notes in the CC_solver project), not here.
+ */
+TEST_CASE("gw_line_scf_lqsgw", "[gw_line][scf][lqsgw]") {
+  lih_t L;
+  auto &comm         = L.mpi->comm;
+  const std::string fa = "gw_line_lqsgw_a", fb = "gw_line_lqsgw_b";
+  auto pa = scheme_params(fa, 6, false, "lqsgw");
+  pa.put("mixing", 0.7);
+  auto A = methods::gw_line::gw_line_scf<HOST_MEMORY>(*L.thc, *L.mf, pa);
+  REQUIRE(A.history.size() >= 3);
+  for (auto const &h : A.history) {
+    app_log(1, "[lqsgw lih222] it {}: mu {:.8f} gap {:.6f} eV max|dH_QP| {:.3e} dSigma {:.3e}", h.iter, h.mu, h.gap * 27.211386,
+            h.dE_qp, h.dSigma);
+    REQUIRE(h.gap > 0.0);
+  }
+  const long n = A.history.size();
+  REQUIRE(A.history[n - 1].dE_qp < A.history[1].dE_qp);
+  auto Hq = read_iter_cplx3(comm, fa + ".gw_line.h5", n, "H_qp");
+  for (long k = 0; k < Hq.extent(0); ++k)
+    for (long i = 0; i < Hq.extent(1); ++i)
+      for (long j = 0; j < Hq.extent(2); ++j) REQUIRE(std::abs(Hq(k, i, j) - std::conj(Hq(k, j, i))) < 1e-12);
+  // restart: 2 + 1 = 3 bitwise
+  {
+    auto p3 = scheme_params(fa + "3", 3, false, "lqsgw");
+    p3.put("mixing", 0.7);
+    auto C = methods::gw_line::gw_line_scf<HOST_MEMORY>(*L.thc, *L.mf, p3);
+    auto p2 = scheme_params(fb, 2, false, "lqsgw");
+    p2.put("mixing", 0.7);
+    methods::gw_line::gw_line_scf<HOST_MEMORY>(*L.thc, *L.mf, p2);
+    auto pr = scheme_params(fb, 3, true, "lqsgw");
+    pr.put("mixing", 0.7);
+    auto B = methods::gw_line::gw_line_scf<HOST_MEMORY>(*L.thc, *L.mf, pr);
+    REQUIRE(B.history.size() == 3);
+    REQUIRE(B.history[2].mu == C.history[2].mu);
+    REQUIRE(B.history[2].gap == C.history[2].gap);
+    REQUIRE(nda::max_element(nda::abs(read_iter_cplx3(comm, fb + ".gw_line.h5", 3, "H_qp") -
+                                      read_iter_cplx3(comm, fa + "3.gw_line.h5", 3, "H_qp"))) == 0.0);
+    remove_file(comm, fa + "3.gw_line.h5");
+  }
+  for (auto const &f : {fa, fb}) remove_file(comm, f + ".gw_line.h5");
 }
