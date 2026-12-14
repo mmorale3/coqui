@@ -16,6 +16,7 @@ add_subdirectory(pproc)
 # is only active when ENABLE_FINUFFT is ON (its CMakeLists returns early otherwise), so
 # with the flag OFF (the default) it does not change the build.
 add_subdirectory(GW_real_axis)
+add_subdirectory(GW_line)
 add_subdirectory(tests)
 
 SET(SRCS
@@ -35,6 +36,6 @@ endif()
 endif()
 
 add_library(methods_lib ${SRCS})
-target_link_libraries(methods_lib PUBLIC meanfield methods_tools_lib eri_lib hf_lib vertex_lib scr_coulomb_lib gw_lib gf2_lib qp_lib scf_lib embed_lib pproc_lib)
+target_link_libraries(methods_lib PUBLIC meanfield methods_tools_lib eri_lib hf_lib vertex_lib scr_coulomb_lib gw_lib gf2_lib qp_lib scf_lib embed_lib pproc_lib gw_line_lib)
 install(TARGETS methods_lib
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
