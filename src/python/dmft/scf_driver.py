@@ -173,7 +173,15 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
 
                 Per-impurity solver parameters (``edmft.impurity``)
                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-                Only TRIQS/CT-SEG is currently supported. Post-processing options are
+                - ``solver`` (``"ctseg"``, ``"c3l"``; default ``"ctseg"``): impurity solver.
+                    ``"c3l"`` = C3LindBlad (CCSD + EOM on a Lindblad pseudomode bath, T = 0,
+                    static interaction); its options go in the ``c3l`` sub-table
+                    (``[gw_edmft.edmft.impurity.c3l]``) and are documented in
+                    :mod:`coqui.dmft.c3l`. It needs no Monte Carlo keys, returns
+                    ``Pi_iw = W_iw = Chi_iw = 0`` (use it with ``lattice_solver = "lqsgw"``,
+                    ``lqsgw.u_mode = "fixed"``) and has no ``chemical_potential`` search.
+
+                The rest of this section describes TRIQS/CT-SEG. Post-processing options are
                 part of the same impurity-solver parameter block.
 
                 Required CT-SEG run controls:
@@ -1510,7 +1518,10 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
 
             # Call impurity solver, and store sigma_imp, vhf_imp, and pi_imp in "Res"
             Res.update(
-                _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'], **solver_params)
+                _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'],
+                                   c3l_inputs=_c3l_inputs(solver_params, Vloc_solver, u_weiss_iw_solver, dm,
+                                                          imp_index),
+                                   **solver_params)
             )
             # convert from triqs Gf to numpy arrays and ir mesh
             Res.update(coqui_dmft.imp_results_to_raw_data(
@@ -1981,7 +1992,10 @@ def _edmft_loop_fixed_gloc_and_wloc(
 
             # Call impurity solver, and store sigma_imp, vhf_imp, and pi_imp in "Res"
             Res.update(
-                _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'], **solver_params)
+                _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'],
+                                   c3l_inputs=_c3l_inputs(solver_params, Vloc_solver, u_weiss_iw_solver, dm,
+                                                          imp_index),
+                                   **solver_params)
             )
             # convert from triqs Gf to numpy arrays and ir mesh
             Res.update(coqui_dmft.imp_results_to_raw_data(
@@ -2158,6 +2172,10 @@ def _check_h0_offdiag(h0_sab, gf_struct, solver_params, name):
     blks = coqui_dmft.arr_to_blk_arr(np.asarray(h0_sab), gf_struct)
     inside = max(float(np.abs(b - np.diag(np.diag(b))).max()) for b in blks)
     between = float(np.abs(np.asarray(h0_sab) - coqui_dmft.blk_arr_to_arr(blks, gf_struct)).max())
+    if _impurity_solver_name(solver_params) == 'c3l':
+        coqui.app_log(1, f"{name}: largest off-diagonal element of h0 inside a solver block {inside*Hartree_eV:.4f} eV "
+                         f"(kept by C3L), between blocks {between*Hartree_eV:.4f} eV (left out by the block structure)")
+        return
     coqui.app_log(1, f"{name}: largest off-diagonal element of h0 inside a solver block {inside*Hartree_eV:.4f} eV "
                      f"(CT-SEG ignores it; limit h0_offdiag_max = {lim*Hartree_eV:.4f} eV), between blocks "
                      f"{between*Hartree_eV:.4f} eV (left out by the block structure)")
@@ -2168,9 +2186,25 @@ def _check_h0_offdiag(h0_sab, gf_struct, solver_params, name):
                            f"impurity key h0_offdiag_max (Hartree; now {lim}) to accept the truncation.")
 
 
-def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
-                       target_density, **solver_params):
+def _impurity_solver_name(solver_params):
+    """Impurity solver of one [gw_edmft.edmft.impurity] block: "ctseg" (default) or "c3l" (validated in io.py)."""
+    return str(solver_params.get('solver', 'ctseg')).lower()
 
+
+def _c3l_inputs(solver_params, Vloc_solver, u_weiss_iw_solver, dm, imp_index):
+    """What C3L needs beyond the TRIQS containers (None for CT-SEG): the 4-index static interaction handed to the
+    solver (product basis), the local density matrix of the lattice G (HF start) and a name for its files."""
+    if _impurity_solver_name(solver_params) != 'c3l':
+        return None
+    return {'Vloc': np.asarray(Vloc_solver), 'u_weiss_iw': np.asarray(u_weiss_iw_solver), 'dm': np.asarray(dm),
+            'name': f"imp{imp_index}"}
+
+
+def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
+                       target_density, c3l_inputs=None, **solver_params):
+
+    solver_name = _impurity_solver_name(solver_params)
+    solver_params.pop('solver', None)
     solver_params.pop('degenerate_blk_thresh', None)
     solver_params.pop('h0_offdiag_max', None)        # consumed by _check_h0_offdiag
     solver_params.pop('set_sigma_infty_to_dc', None)
@@ -2181,6 +2215,19 @@ def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
     solver_params.pop("retardation", None)
     solver_params.pop("static_u_source", None)
     mu_params = solver_params.pop('chemical_potential', None)
+
+    if solver_name == 'c3l':
+        if mu_params is not None:
+            raise ValueError("The impurity chemical-potential search (chemical_potential) is not implemented for "
+                             "solver = \"c3l\".")
+        solver_results = coqui_dmft.c3l.solve_c3l_imp(delta_iw, h0, u_weiss_iw, h_int, c3l_inputs=c3l_inputs,
+                                                      **solver_params)
+        solver_results['mu_imp'] = 0.0
+        imp_density = sum(occ.sum() for occ in solver_results['orbital_occupations'].values())
+        solver_results['density'] = imp_density
+        coqui.app_log(1, f"Total impurity densities = {imp_density}")
+        coqui.app_log(1, f"Convergence of impurity density: {imp_density - target_density}\n")
+        return solver_results
 
     if mu_params is not None:
         dens_solver_params = solver_params.copy()
@@ -2411,7 +2458,10 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
             u_weiss_iw = coqui_dmft.symmetrize_blk2_gf(u_weiss_iw, degenerate_blk, Input['gf_struct'])
 
         # Call impurity solver, and store sigma_imp, vhf_imp, and pi_imp in "Res"
-        Res = _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'], **solver_params)
+        Res = _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'],
+                                 c3l_inputs=_c3l_inputs(solver_params, Input['Vloc'], Input['u_weiss_iw'], dm,
+                                                        imp_index),
+                                 **solver_params)
 
         # convert from triqs Gf to numpy arrays and ir mesh
         Res.update(coqui_dmft.imp_results_to_raw_data(

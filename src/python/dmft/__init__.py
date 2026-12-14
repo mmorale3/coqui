@@ -43,6 +43,8 @@ if _TRIQS_AVAILABLE:
     _TRIQS_CTSEG_AVAILABLE = True
   except ImportError:
     pass
+  # C3L adapter: needs only TRIQS + scipy here; the C3L library is loaded (or run in its own interpreter) on demand
+  from . import c3l
 
 def __getattr__(name):
   if not _TRIQS_AVAILABLE:

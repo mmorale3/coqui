@@ -526,6 +526,7 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
         for solver_params in solver_list:
             if 'degenerate_blk' in solver_params:
                 solver_params['degenerate_blk'] = [np.array(x) for x in solver_params['degenerate_blk']]
+            _check_impurity_solver(solver_params, gw_edmft_params, screen_type)
         
         gw_edmft_params['impurity']['solver'] = solver_list
 
@@ -540,15 +541,53 @@ def convert_gw_edmft_params(gw_edmft_params: dict):
     return gw_edmft_params
 
 
+IMPURITY_SOLVERS = ('ctseg', 'c3l')
+
+
+def _check_impurity_solver(solver_params, gw_edmft_params, screen_type):
+    """
+    The ``solver`` key of one ``[gw_edmft.edmft.impurity]`` block: "ctseg" (default) or "c3l".
+
+    C3L (coqui.dmft.c3l) is deterministic and returns no impurity polarizability (Pi_iw = W_iw = Chi_iw = 0), so it
+    needs neither the Monte-Carlo cycle keys nor the impurity chemical-potential search (not implemented for it), and
+    it may only be used where the bosonic Weiss field does not consume Pi_imp: lattice_solver = "lqsgw" with
+    lqsgw.u_mode = "fixed", unless c3l.allow_zero_pi = true is set explicitly.
+    """
+    solver = str(solver_params.get('solver', 'ctseg')).lower()
+    if solver not in IMPURITY_SOLVERS:
+        raise ValueError(f"[gw_edmft.edmft.impurity] solver must be one of {IMPURITY_SOLVERS} (got {solver!r}).")
+    if 'solver' in solver_params:
+        solver_params['solver'] = solver
+    if solver != 'c3l':
+        return
+    c3l_params = solver_params.get('c3l', {}) or {}
+    if not isinstance(c3l_params, dict):
+        raise ValueError("[gw_edmft.edmft.impurity.c3l] must be a table of C3L options.")
+    if 'chemical_potential' in solver_params:
+        raise ValueError("solver = \"c3l\": the impurity chemical-potential search (chemical_potential) is not "
+                         "implemented for C3L.")
+    fixed_u = (gw_edmft_params.get('lattice_solver') == 'lqsgw'
+               and gw_edmft_params.get('lqsgw', {}).get('u_mode', 'fixed') == 'fixed')
+    if not fixed_u and not c3l_params.get('allow_zero_pi', False):
+        raise ValueError("solver = \"c3l\" returns no impurity polarizability (Pi_imp = 0): use it with "
+                         "lattice_solver = \"lqsgw\" and lqsgw.u_mode = \"fixed\", or set c3l.allow_zero_pi = true "
+                         f"if the bosonic Weiss field does not use Pi_imp (lattice_solver = "
+                         f"{gw_edmft_params.get('lattice_solver')!r}, screen_type = {screen_type!r}).")
+
+
 # Need to be careful with non-ct-qmc solver
 def _normalize_solver_params_list(solver_params_list, comm_size):
     """
-    Scale Monte-Carlo cycle counts by MPI communicator size.
+    Scale Monte-Carlo cycle counts by MPI communicator size. Deterministic solvers (solver = "c3l") are copied
+    unchanged: they have no cycle keys.
     """
     assert isinstance(solver_params_list, list), "solver_params_list must be a list of dictionaries."
     normalized_list = []
     for solver_params in solver_params_list:
         solver_params_norm = deepcopy(solver_params)
+        if str(solver_params_norm.get('solver', 'ctseg')).lower() == 'c3l':
+            normalized_list.append(solver_params_norm)
+            continue
 
         mu_params = solver_params_norm.get('chemical_potential')
         if mu_params: 
