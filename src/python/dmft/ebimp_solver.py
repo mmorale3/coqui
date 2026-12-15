@@ -42,6 +42,11 @@ misspelled key silently). CoQui-side keys, not forwarded:
   - ``backend`` ("torch" | "fused" | "numpy"): ebimp contraction backend for this solve (default: the environment
     variable ``EBIMP_BACKEND``, else ebimp's default "torch"; "numpy" is the reference).
   - ``workdir`` (str): if set, a JSON file ``ebimp_<n>.diagnostics.json`` per solve is written there.
+  - ``spin_average`` (bool, default false): return the paramagnetic projection of a spin-polarized solution (e.g.
+    the local-moment ground state that ``symmetry = "general"`` finds for a Mott impurity with a gapped bath):
+    G -> (G_up + G_dn)/2 per spin-partner block pair, Sigma = <G0_fit^-1> - <G>^-1 with G0_fit^-1 = Sigma + G^-1
+    of each spin (the adapter's own Dyson relation with the fitted bath), Sigma_infty and occupations averaged.
+    Chi/Pi/W are spin sums already. The moment max|n_up - n_dn| is reported in the diagnostics.
 
 Other keys of the impurity block (CT-SEG options, ``degenerate_blk``, ...) are ignored with a log line.
 
@@ -72,7 +77,7 @@ ADAPTER_KEYS = frozenset((
     "mf_mode", "nb_max", "tol", "maxiter", "lang_firsov", "lf_alpha2_min", "scan_ansatz", "scan_margin",
     "cc_first_maxiter", "chi_tol", "on_green",
 ))
-COQUI_KEYS = frozenset(("backend", "workdir"))
+COQUI_KEYS = frozenset(("backend", "workdir", "spin_average"))
 _BACKENDS = ("torch", "fused", "numpy")
 _SOLVE_COUNT = [0]
 
@@ -203,6 +208,38 @@ def _arrays(res, gf_struct):
     return out
 
 
+def _spin_pairs(gf_struct):
+    """[(up block index, down block index)]: the k-th up block with the k-th down block (equal sizes)."""
+    up = [i for i, (name, _) in enumerate(gf_struct) if name.lower().startswith("up")]
+    dn = [i for i, (name, _) in enumerate(gf_struct) if not name.lower().startswith("up")]
+    if len(up) != len(dn) or any(gf_struct[a][1] != gf_struct[b][1] for a, b in zip(up, dn)):
+        raise ValueError(f"spin_average: no up/down block pairing in {gf_struct}")
+    return list(zip(up, dn))
+
+
+def spin_average(payload, gf_struct):
+    """In place: paramagnetic projection of the numpy payload (see ``spin_average`` in the module docstring).
+    Returns the moment max|n_up - n_dn| before averaging."""
+    names = [name for name, _ in gf_struct]
+    moment = 0.0
+    for a, b in _spin_pairs(gf_struct):
+        na, nb = names[a], names[b]
+        G = {n: payload["G"][n] for n in (na, nb)}
+        sinf = {na: payload["Sigma_infty"][a], nb: payload["Sigma_infty"][b]}
+        g0inv = [payload["Sigma"][n] + sinf[n][None] + np.linalg.inv(G[n]) for n in (na, nb)]
+        g_avg = 0.5 * (G[na] + G[nb])
+        sinf_avg = 0.5 * (sinf[na] + sinf[nb])
+        sig_avg = 0.5 * (g0inv[0] + g0inv[1]) - np.linalg.inv(g_avg) - sinf_avg[None]
+        occ_avg = 0.5 * (payload["occ"][na] + payload["occ"][nb])
+        moment = max(moment, float(np.abs(payload["occ"][na] - payload["occ"][nb]).max()))
+        for n, i in ((na, a), (nb, b)):
+            payload["G"][n] = g_avg.copy()
+            payload["Sigma"][n] = sig_avg.copy()
+            payload["Sigma_infty"][i] = sinf_avg.copy()
+            payload["occ"][n] = occ_avg.copy()
+    return moment
+
+
 def solve_ebimp_imp(delta_iw, h0, u_weiss_iw, h_int, **solver_params):
     """
     Solve one impurity problem with ebimp (CC, T = 0).
@@ -228,7 +265,10 @@ def solve_ebimp_imp(delta_iw, h0, u_weiss_iw, h_int, **solver_params):
             _restore_backend(previous)
         seconds = time.time() - t0
         payload = _arrays(res, gf_struct)
-        payload["diagnostics"] = json.dumps(_diagnostics(res.get("ebimp", {}), seconds))
+        diag = _diagnostics(res.get("ebimp", {}), seconds)
+        if cparams.get("spin_average"):
+            diag["spin_average_moment"] = spin_average(payload, gf_struct)
+        payload["diagnostics"] = json.dumps(diag)
         if cparams.get("workdir"):
             os.makedirs(cparams["workdir"], exist_ok=True)
             with open(os.path.join(cparams["workdir"], f"ebimp_{count:03d}.diagnostics.json"), "w") as f:
@@ -239,7 +279,8 @@ def solve_ebimp_imp(delta_iw, h0, u_weiss_iw, h_int, **solver_params):
     diag = json.loads(payload["diagnostics"])
     _log(f"ebimp: N = {diag.get('nelec')}, E = {diag.get('energy')}, bath fit error {diag.get('fermion_fit_error')}, "
          f"boson fit error {diag.get('boson_fit_error')}, modes {diag.get('model', {}).get('n_modes')}, "
-         f"bath spin-orbitals {diag.get('model', {}).get('n_bath_spin_orbitals')}, {diag.get('seconds', 0.0):.1f} s")
+         f"bath spin-orbitals {diag.get('model', {}).get('n_bath_spin_orbitals')}, {diag.get('seconds', 0.0):.1f} s"
+         + (f", spin-averaged (moment {diag['spin_average_moment']:.4f})" if "spin_average_moment" in diag else ""))
     return _pack(payload, delta_iw, u_weiss_iw, gf_struct)
 
 

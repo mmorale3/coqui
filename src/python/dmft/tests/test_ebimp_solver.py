@@ -65,8 +65,8 @@ BATH_EPS = np.array([-0.5, 0.2, 1.0])
 BATH_V = np.array([0.3, 0.35, 0.25])
 
 
-def _delta(iw):
-    return np.sum(BATH_V[None] ** 2 / (iw[:, None] - BATH_EPS[None]), axis=1)
+def _delta(iw, eps=BATH_EPS, V=BATH_V):
+    return np.sum(np.asarray(V)[None] ** 2 / (iw[:, None] - np.asarray(eps)[None]), axis=1)
 
 
 def _d0(inu, lam, w0):
@@ -75,7 +75,7 @@ def _d0(inu, lam, w0):
     return -2.0 * lam ** 2 * w0 / (w0 ** 2 + nu ** 2)
 
 
-def _problem(eps_d=-0.6, U=1.5, lam=0.0, w0=0.9, beta=50.0, wmax=10.0, eps_dlr=1e-10):
+def _problem(eps_d=-0.6, U=1.5, lam=0.0, w0=0.9, beta=50.0, wmax=10.0, eps_dlr=1e-10, bath=(BATH_EPS, BATH_V)):
     """TRIQS containers of a single-orbital impurity, as the driver passes them to CT-SEG (DLR meshes, 1x1 blocks)."""
     from triqs.gfs import MeshDLRImFreq, BlockGf, Block2Gf, Gf
     from coqui.dmft.triqs_utils import h0_operator, h_int_density_density
@@ -86,7 +86,7 @@ def _problem(eps_d=-0.6, U=1.5, lam=0.0, w0=0.9, beta=50.0, wmax=10.0, eps_dlr=1
     inu = np.array([complex(z.value) for z in mesh_b])
     delta = BlockGf(mesh=mesh_f, gf_struct=gf_struct)
     for name, _ in gf_struct:
-        delta[name].data[:, 0, 0] = _delta(iw)
+        delta[name].data[:, 0, 0] = _delta(iw, *bath)
     h0_sab = np.array([[[eps_d]]] * 2)
     h0 = h0_operator(h0_sab, gf_struct)
     V = np.zeros((1, 1, 1, 1))
@@ -314,6 +314,39 @@ def test_coqui_solve_ebimp_imp_packs_ctseg_containers(monkeypatch, tmp_path):
     assert res["Pi_iw"].target_shape == (1, 1) and np.abs(res["Pi_iw"].data).max() == 0.0
 
 
+def test_coqui_spin_average_of_a_polarized_solution(monkeypatch):
+    """spin_average: G averaged, Sigma from <G0_fit^-1> - <G>^-1 (Dyson with the fitted bath kept exact)."""
+    _need_coqui()
+    from coqui.dmft import ebimp_solver as es
+    P = _problem(U=1.0, eps_d=-0.5)
+    iw = P["iw"]
+    sinf = {"up_0": 0.9, "down_0": 0.1}            # U n_-sigma of a moment n_up = 0.9, n_dn = 0.1
+    dyn = {"up_0": 0.02 / (iw - 0.3), "down_0": 0.05 / (iw + 0.4)}
+    g0inv = iw - P["eps_d"] - _delta(iw)
+
+    def solve_dynamic_imp(Delta_iw, h_loc0, U_iw, h_int, **params):
+        G, S = Delta_iw.copy(), Delta_iw.copy()
+        for name, _ in P["gf_struct"]:
+            G[name].data[:, 0, 0] = 1.0 / (g0inv - sinf[name] - dyn[name])
+            S[name].data[:, 0, 0] = dyn[name]
+        return {"G_iw": G, "Sigma_iw": S, "Sigma_infty": [np.array([[sinf["up_0"]]]), np.array([[sinf["down_0"]]])],
+                "orbital_occupations": {"up_0": np.array([0.1]), "down_0": np.array([0.9])},
+                "average_order": 0.0, "average_sign": 1.0, "ebimp": {"nelec": 5, "energy": -1.0}}
+
+    monkeypatch.setattr(es, "_adapter", lambda: types.SimpleNamespace(solve_dynamic_imp=solve_dynamic_imp))
+    res = es.solve_ebimp_imp(P["delta"], P["h0"], P["u_weiss"], P["h_int"], ebimp={"spin_average": True})
+    g_avg = 0.5 * sum(1.0 / (g0inv - sinf[n] - dyn[n]) for n in sinf)
+    for name, _ in P["gf_struct"]:
+        assert np.abs(res["G_iw"][name].data[:, 0, 0] - g_avg).max() < 1e-14
+        stot = res["Sigma_iw"][name].data[:, 0, 0] + res["Sigma_infty"][0][0, 0]
+        assert np.abs(1.0 / (g0inv - stot) - g_avg).max() < 1e-12
+        assert abs(res["orbital_occupations"][name][0] - 0.5) < 1e-14
+    assert all(abs(s[0, 0] - 0.5) < 1e-14 for s in res["Sigma_infty"])
+    assert abs(json.loads(res["ebimp_diagnostics"])["spin_average_moment"] - 0.8) < 1e-14
+    with pytest.raises(ValueError, match="pairing"):
+        es._spin_pairs([("up_0", 1), ("up_1", 1)])
+
+
 # ==========================================================================
 # ebimp tier (coqui + triqs + ebimp)
 # ==========================================================================
@@ -401,3 +434,34 @@ def test_ebimp_mu_search_through_the_driver():
           f"n = {res['density']:.6f}")
     assert res["mu_imp"] > 0
     assert res["density"] > n0   # reached within 0.02, or the closest side of a T = 0 jump
+
+
+@pytest.mark.xfail(reason="ebimp 9ed216a: the E(N) sector walk aborts with 'vanishing zeroth-order denominator' "
+                          "when a neighbouring sector has an exactly degenerate reference (job 7697291)", strict=False)
+def test_ebimp_local_moment_spin_average_cc_matches_ed():
+    """Half-filled Anderson impurity (U = 2, eps_d = -1) with a weakly coupled, strongly gapped particle-hole
+    symmetric bath (levels +-2): 3 sites at half filling, the exact ground state is a local-moment doublet (odd N).
+    symmetry = "general" + spin_average (paramagnetic projection) for CC and for ED (one S_z component of the exact
+    doublet, averaged)."""
+    _need_ebimp()
+    import coqui.dmft.scf_driver as sd
+    bath = (np.array([-2.0, 2.0]), np.array([0.25, 0.25]))
+    P = _problem(U=2.0, eps_d=-1.0, bath=bath)
+    out = {}
+    for solver in ("cc", "ed"):
+        out[solver] = sd._solver_inner_loop(None, P["h0"], P["delta"], P["u_weiss"], P["h_int"], 1.0, solver="ebimp",
+                                            ebimp={"n_bath": 4, "solver": solver, "symmetry": "general",
+                                                   "spin_average": True, "backend": "numpy", "compute_chi": False})
+    cc, ed = out["cc"], out["ed"]
+    dcc, ded = (json.loads(r["ebimp_diagnostics"]) for r in (cc, ed))
+    g_cc, g_ed = cc["G_iw"]["up_0"].data[:, 0, 0], ed["G_iw"]["up_0"].data[:, 0, 0]
+    dg = np.abs(g_cc - g_ed).max() / np.abs(g_ed).max()
+    print(f"\n[ebimp local moment] N cc/ed {dcc['nelec']}/{ded['nelec']}, moment cc {dcc['spin_average_moment']:.4f} "
+          f"ed {ded['spin_average_moment']:.4f}, n cc {cc['orbital_occupations']['up_0'][0]:.6f} "
+          f"ed {ed['orbital_occupations']['up_0'][0]:.6f}, max|dG|/max|G| {dg:.2e}, "
+          f"bath spin-orbitals {dcc['model']['n_bath_spin_orbitals']}")
+    assert ded["nelec"] % 2 == 1 and dcc["nelec"] == ded["nelec"] and ded["spin_average_moment"] > 0.5
+    assert dcc["spin_average_moment"] > 0.5
+    assert np.abs(cc["G_iw"]["up_0"].data - cc["G_iw"]["down_0"].data).max() == 0.0
+    assert abs(cc["orbital_occupations"]["up_0"][0] - 0.5) < 1e-6      # particle-hole symmetric
+    assert dg < 5e-2
