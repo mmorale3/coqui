@@ -468,13 +468,12 @@ def test_ebimp_mu_search_through_the_driver():
     assert res["density"] > n0   # reached within 0.02, or the closest side of a T = 0 jump
 
 
-@pytest.mark.xfail(reason="ebimp 9ed216a: the E(N) sector walk aborts with 'vanishing zeroth-order denominator' "
-                          "when a neighbouring sector has an exactly degenerate reference (job 7697291)", strict=False)
 def test_ebimp_local_moment_spin_average_cc_matches_ed():
     """Half-filled Anderson impurity (U = 2, eps_d = -1) with a weakly coupled, strongly gapped particle-hole
     symmetric bath (levels +-2): 3 sites at half filling, the exact ground state is a local-moment doublet (odd N).
-    symmetry = "general" + spin_average (paramagnetic projection) for CC and for ED (one S_z component of the exact
-    doublet, averaged)."""
+    symmetry = "general" + spin_average (paramagnetic projection) for CC and for ED. CC breaks the symmetry
+    (moment > 0.5) and spin_average restores it; ED already averages the degenerate doublet (CC_EDMFT >= 02073c2,
+    whose sector walk skips degenerate references), so its pre-average moment is 0."""
     _need_ebimp()
     import coqui.dmft.scf_driver as sd
     bath = (np.array([-2.0, 2.0]), np.array([0.25, 0.25]))
@@ -492,8 +491,9 @@ def test_ebimp_local_moment_spin_average_cc_matches_ed():
           f"ed {ded['spin_average_moment']:.4f}, n cc {cc['orbital_occupations']['up_0'][0]:.6f} "
           f"ed {ed['orbital_occupations']['up_0'][0]:.6f}, max|dG|/max|G| {dg:.2e}, "
           f"bath spin-orbitals {dcc['model']['n_bath_spin_orbitals']}")
-    assert ded["nelec"] % 2 == 1 and dcc["nelec"] == ded["nelec"] and ded["spin_average_moment"] > 0.5
+    assert ded["nelec"] % 2 == 1 and dcc["nelec"] == ded["nelec"]
     assert dcc["spin_average_moment"] > 0.5
+    assert ded["spin_average_moment"] < 1e-8 or ded["spin_average_moment"] > 0.5
     assert np.abs(cc["G_iw"]["up_0"].data - cc["G_iw"]["down_0"].data).max() == 0.0
     assert abs(cc["orbital_occupations"]["up_0"][0] - 0.5) < 1e-6      # particle-hole symmetric
-    assert dg < 5e-2
+    assert dg < 1e-4   # 2.7e-7 with CC_EDMFT b43c0b4 (job 7724056)
