@@ -57,7 +57,9 @@ like ``coqui.dmft.compute_mu_impurity`` with occupations from ``ebimp.edmft.adap
 it also stops when the bracket is narrower than ``mu_tol`` (Hartree, default 1e-4): at T = 0 the impurity density
 jumps where the ground-state sector N changes, so a target inside the jump cannot be reached. Keys: ``tolerance``
 (default 0.1 electrons, as for CT-SEG), ``mu_tol``, ``step`` (initial bracket step, default 0.2 Ha),
-``max_evals`` (default 40).
+``max_evals`` (default 40), ``warm_start`` (default true: start the search at the previous mu_imp of the impurity, or
+at the atomic seed's mu_at right after init_imp_results = "atomic"; the "dc"-start levels of a Mott impurity can be
+several eV from the level that holds N electrons, i.e. many bracket steps from 0), ``mu0`` (Ha, explicit start).
 """
 
 import json

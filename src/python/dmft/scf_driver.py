@@ -1599,7 +1599,7 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
                     _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int, Input['density'],
                                        c3l_inputs=_c3l_inputs(solver_params, Vloc_solver, u_weiss_iw_solver, dm,
                                                               imp_index),
-                                       **solver_params)
+                                       mu_start=_mu_imp_start(Res), **solver_params)
                 )
                 # convert from triqs Gf to numpy arrays and ir mesh
                 Res.update(coqui_dmft.imp_results_to_raw_data(
@@ -1840,7 +1840,8 @@ def _atomic_seed_results(coqui_mpi, dmft_state, Input, Res, solver_params, Vloc_
         'Sigma_infty': [np.ascontiguousarray(b.real) for b in coqui_dmft.arr_to_blk_arr(seed.sigma_infty, gf_struct)],
         'Pi_iw': Pi_iw, 'W_iw': Pi_iw.copy(), 'Chi_iw': Pi_iw.copy(),
         'orbital_occupations': {k: np.array(v) for k, v in occ.items()},
-        'average_order': 0.0, 'average_sign': 1.0, 'mu_imp': 0.0, 'density': float(seed.occupations.sum()),
+        # mu_imp = mu_at: the seed's level correction (Sigma_seed carries -mu_at), the start of the next ebimp mu search
+        'average_order': 0.0, 'average_sign': 1.0, 'mu_imp': float(seed.mu_at), 'density': float(seed.occupations.sum()),
         'G_iw_data': coqui_dmft.arr_to_blk_arr(G_ir, gf_struct),
         'Sigma_iw_data': coqui_dmft.arr_to_blk_arr(S_ir, gf_struct),
         'atomic_seed': {'filling': seed.filling, 'mu_at': seed.mu_at, 'gap': seed.gap, 'degeneracy': seed.degeneracy,
@@ -2418,8 +2419,19 @@ def _c3l_inputs(solver_params, Vloc_solver, u_weiss_iw_solver, dm, imp_index):
             'name': f"imp{imp_index}"}
 
 
+def _mu_imp_start(Res):
+    """
+    Start of the T = 0 impurity mu search (solver = "ebimp", chemical_potential.warm_start): the stored mu_imp of
+    this impurity's previous solution (also after a restart). For an atomic seed (init_imp_results = "atomic") that is
+    the seed's mu_at (_atomic_seed_results), the level shift that puts the atomic gap at the lattice chemical
+    potential; for a fresh "dc" start it is 0.
+    """
+    mu = Res.get('mu_imp')
+    return None if mu is None else float(np.real(mu))
+
+
 def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
-                       target_density, c3l_inputs=None, **solver_params):
+                       target_density, c3l_inputs=None, mu_start=None, **solver_params):
 
     solver_name = _impurity_solver_name(solver_params)
     solver_params.pop('solver', None)
@@ -2449,7 +2461,8 @@ def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
         return solver_results
 
     if solver_name == 'ebimp':
-        return _ebimp_inner_loop(h0, delta_iw, u_weiss_iw, h_int, target_density, mu_params, solver_params)
+        return _ebimp_inner_loop(h0, delta_iw, u_weiss_iw, h_int, target_density, mu_params, solver_params,
+                                 mu_start=mu_start)
 
     if mu_params is not None:
         dens_solver_params = solver_params.copy()
@@ -2496,16 +2509,27 @@ def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
     return solver_results
 
 
-def _ebimp_inner_loop(h0, delta_iw, u_weiss_iw, h_int, target_density, mu_params, solver_params):
-    """solver = "ebimp": optional impurity mu search (T = 0 bisection, coqui.dmft.ebimp_solver), then the solve."""
+def _ebimp_inner_loop(h0, delta_iw, u_weiss_iw, h_int, target_density, mu_params, solver_params, mu_start=None):
+    """
+    solver = "ebimp": optional impurity mu search (T = 0 bisection, coqui.dmft.ebimp_solver), then the solve. The
+    search starts at chemical_potential.mu0 (Ha) if given, else (warm_start, default true) at ``mu_start`` (the previous
+    mu_imp of this impurity, or the atomic seed's mu_at; see _mu_imp_start), else at 0.
+    """
     ebimp = coqui_dmft.ebimp_solver
     if mu_params is not None:
+        if mu_params.get('mu0') is not None:
+            mu0, origin = float(mu_params['mu0']), "chemical_potential.mu0"
+        elif mu_params.get('warm_start', True) and mu_start is not None:
+            mu0, origin = float(mu_start), "warm start (previous mu_imp / atomic seed mu_at)"
+        else:
+            mu0, origin = 0.0, "default"
+        coqui.app_log(1, f"ebimp mu search: start mu_imp = {mu0:.6f} Ha ({mu0*Hartree_eV:.4f} eV, {origin})")
         gf_struct = [(bl, gf.target_shape[0]) for (bl, gf) in delta_iw]
         h0_sab = coqui_dmft.h0_operator_to_array(h0, gf_struct)
         compute_nelec_fcn = partial(ebimp.compute_nelec_from_ebimp, gf_struct=gf_struct, h0_sab=h0_sab,
                                     delta_iw=delta_iw, u_weiss_iw=u_weiss_iw, h_int=h_int, **solver_params)
         mu_imp, _ = ebimp.compute_mu_impurity_t0(
-            target_density, compute_nelec_fcn, tolerance=mu_params.get('tolerance', 0.1), mu0=0.0,
+            target_density, compute_nelec_fcn, tolerance=mu_params.get('tolerance', 0.1), mu0=mu0,
             step=mu_params.get('step', 0.2), mu_tol=mu_params.get('mu_tol', 1e-4),
             max_evals=int(mu_params.get('max_evals', 40)))
         h0_mat_shifted = np.array([h0_mat - np.eye(h0_mat.shape[0])*mu_imp for h0_mat in h0_sab])

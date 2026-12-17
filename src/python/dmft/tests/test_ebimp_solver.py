@@ -264,6 +264,38 @@ def test_coqui_solver_inner_loop_ebimp_mu_search_shifts_h0(monkeypatch):
     assert np.allclose(np.asarray(seen["h0"]).reshape(-1), 0.1 - res["mu_imp"])
 
 
+def test_coqui_solver_inner_loop_ebimp_mu_search_warm_start(monkeypatch):
+    """The ebimp mu search starts at mu_start (previous mu_imp / atomic seed mu_at) unless warm_start = false or an
+    explicit chemical_potential.mu0 is given; _mu_imp_start reads the stored mu_imp."""
+    _need_coqui()
+    import coqui.dmft.scf_driver as sd
+    from coqui.dmft import ebimp_solver as es
+    P = _problem(eps_d=0.1)
+    evals = []
+
+    def fake_nelec(gf_struct, h0_sab, delta_iw, u_weiss_iw, h_int, mu, **params):
+        evals.append(mu)
+        return 2 * (0.4 + mu)
+
+    monkeypatch.setattr(es, "compute_nelec_from_ebimp", fake_nelec)
+    monkeypatch.setattr(es, "solve_ebimp_imp", lambda *a, **k: _fake_results())
+    run = lambda mu_start, **cp: sd._solver_inner_loop(
+        None, P["h0"], P["delta"], P["u_weiss"], P["h_int"], 1.0, solver="ebimp", ebimp={"n_bath": 3},
+        chemical_potential={"tolerance": 1e-4, "step": 0.02, **cp}, mu_start=mu_start)
+    res = run(0.1)                                   # warm start on the answer: one density evaluation
+    assert evals == [0.1] and abs(res["mu_imp"] - 0.1) < 1e-12
+    evals.clear()
+    res = run(0.1, warm_start=False)                 # from 0 with step 0.02: several evaluations
+    assert evals[0] == 0.0 and len(evals) > 3 and abs(res["mu_imp"] - 0.1) < 1e-4
+    evals.clear()
+    res = run(0.5, mu0=0.1)                          # explicit start wins over the warm start
+    assert evals == [0.1]
+    evals.clear()
+    run(None)                                        # nothing stored: from 0
+    assert evals[0] == 0.0
+    assert sd._mu_imp_start({'mu_imp': 0.182}) == 0.182 and sd._mu_imp_start({}) is None
+
+
 def test_coqui_solve_ebimp_imp_packs_ctseg_containers(monkeypatch, tmp_path):
     """TRIQS side of solve_ebimp_imp with a mocked adapter (U = 0 answer); Chi/Pi/W are zero-filled when the adapter
     returns none (compute_chi = false)."""

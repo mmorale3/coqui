@@ -278,6 +278,8 @@ def test_first_gloc_and_delta_gapped_with_atomic_metallic_with_dc(norb, n_target
     Res.update(scf_driver._atomic_seed_results(None, _State(iaft), Input, Res,
                                                {'solver': 'ctseg', 'init_imp_results': 'atomic'}, W, u0, None, 0))
     assert Res['atomic_seed']['filling'] == n_target
+    # mu_imp of the seed = mu_at (start of the next ebimp mu search, scf_driver._mu_imp_start)
+    assert Res['mu_imp'] == Res['atomic_seed']['mu_at'] and scf_driver._mu_imp_start(Res) == Res['mu_imp']
     # the static DC of the seed pass (dynamic DC zero in this static model)
     Res['Sigma_infty_dc'] = coqui_dmft.arr_to_blk_arr(vhf_dc, gf)
     Res['Sigma_iw_dc_data'] = coqui_dmft.arr_to_blk_arr(zero, gf)
