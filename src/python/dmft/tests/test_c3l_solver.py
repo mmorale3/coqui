@@ -110,6 +110,11 @@ def test_core_params_defaults_and_validation():
         core.resolve_params({"homotopy": [0.5, 0.2, 1.0]})
     with pytest.raises(ValueError, match="gamma_min"):
         core.resolve_params({"bath_gamma_min": 0.0})
+    assert p["bath_occupation"] == "mode"
+    with pytest.raises(ValueError, match="bath_occupation"):
+        core.resolve_params({"bath_occupation": "thermal"})
+    with pytest.raises(ValueError, match="bath_gamma"):
+        core.resolve_params({"bath_gamma": -1.0})
 
 
 def test_core_block_layout_follows_gf_struct_offsets():
@@ -235,6 +240,105 @@ def test_core_model_hybridization_is_the_fitted_bath(spin_mode):
         assert np.abs(got - ref).max() < 1e-12
     # occupied modes carry gain, empty modes loss
     assert np.all(np.diag(gain).real[n_imp:][np.concatenate([f["branch"] for f in fits]) < 0] > 0)
+
+
+def _quadratic_ness(E, loss, gain):
+    """Steady covariance gamma[p, q] = <a+_q a_p> of a quadratic Lindbladian (as c3l.quadratic_ness)."""
+    import scipy.linalg
+    A = -1j * E - loss - gain
+    return scipy.linalg.solve_sylvester(A, A.conj().T, -2.0 * gain)
+
+
+def _ground_state_density(E, n_imp):
+    lam, U = np.linalg.eigh(E)
+    Uo = U[:n_imp, lam < 0]
+    return Uo @ Uo.conj().T
+
+
+#: LiH-like gapped impurity problem (Ha): impurity level, discrete bath poles and weights. The impurity-like state
+#: (about -0.46 Ha) has half of its bath character on empty poles.
+_GAPPED = dict(h=-0.2512, e=np.array([-0.8155, -0.1957, 0.2078, 0.4883, 1.8619, 4.5966]),
+               w=np.array([0.01114, 0.00398, 0.05684, 0.05627, 0.08541, 0.08922]))
+
+
+def _gapped_problem():
+    n = np.unique(np.r_[np.arange(0, 30), np.geomspace(30, 2.0e5, 40).astype(int)])
+    n = np.r_[-n[::-1] - 1, n]
+    beta = 2000.0
+    wn = (2 * n + 1) * np.pi / beta
+    D = (_GAPPED["w"][None, :] / (1j * wn[:, None] - _GAPPED["e"][None, :])).sum(1)
+    delta = np.zeros((len(wn), 2, 1, 1), complex)
+    delta[:, 0, 0, 0] = delta[:, 1, 0, 0] = D
+    h0 = np.full((2, 1, 1), _GAPPED["h"] + 0j)
+    E = np.diag(np.r_[_GAPPED["h"], _GAPPED["e"]]).astype(complex)
+    E[0, 1:] = E[1:, 0] = np.sqrt(_GAPPED["w"])
+    return beta, wn, h0, delta, E
+
+
+def test_core_ground_state_dissipators_make_the_ground_state_stationary():
+    rng = np.random.default_rng(3)
+    for n_imp, nb in ((1, 6), (2, 7)):
+        n = n_imp + nb
+        X = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+        E = 0.5 * (X + X.conj().T)
+        lam, U = np.linalg.eigh(E)
+        P_occ = U[:, lam < 0] @ U[:, lam < 0].conj().T
+        for gamma in (1e-3, 0.3):
+            loss, gain, info = core.ground_state_dissipators(E, n_imp, gamma, mix=0.0)
+            assert np.abs(loss[:n_imp]).max() == 0.0 and np.abs(gain[:, :n_imp]).max() == 0.0   # bath only
+            assert np.linalg.eigvalsh(loss).min() > -1e-12 and np.linalg.eigvalsh(gain).min() > -1e-12
+            assert info["min_relative_damping"] > 1e-6
+            assert np.abs(_quadratic_ness(E, loss, gain) - P_occ).max() < 1e-9
+            # default: slightly mixed steady state, occupations strictly inside [0, 1]
+            loss, gain, info = core.ground_state_dissipators(E, n_imp, gamma)
+            ness = _quadratic_ness(E, loss, gain)
+            occ = np.linalg.eigvalsh(ness)
+            assert np.abs(ness - P_occ).max() < 1e-4 and occ.min() > 0.0 and occ.max() < 1.0
+
+
+def test_core_hermitian_fit_recovers_a_discrete_bath():
+    beta, wn, h0, delta, E = _gapped_problem()
+    fits = core.fit_bath(wn, delta, [(0, (0,)), (1, (0,))], spin_list=(0,), gamma_min=1e-3, e_max=10.0,
+                         modes_per_branch=4, n_starts=4, hermitian=True)
+    assert fits[0]["err_max"] < 1e-5 and np.all(fits[0]["gamma"] == 0.0)
+
+
+@pytest.mark.parametrize("modes", [3, 4])
+def test_core_gapped_bath_u0_density_is_exact_with_ground_state_occupation(modes):
+    """Regression (LiH Part A): U = 0, gapped bath. The "ground_state" bath reproduces the T = 0 density of the
+    exact bath; the "mode" construction (gain on e < 0 modes, loss on e > 0 modes) does not, whatever the damping."""
+    beta, wn, h0, delta, E = _gapped_problem()
+    n_exact = _ground_state_density(E, 1)[0, 0].real
+    no_terms = (np.zeros((0, 4), np.int64), np.zeros(0, complex))
+    for occupation, gmin in (("ground_state", 1e-3), ("mode", 1e-3), ("mode", 1e-5)):
+        params = core.resolve_params({"bath_occupation": occupation, "bath_modes_per_branch": modes,
+                                      "bath_gamma_min": gmin, "bath_n_starts": 4})
+        prob = core.build_problem(beta=beta, wn=wn, h0=h0, delta=delta, blocks=[(0, (0,)), (1, (0,))],
+                                  terms=no_terms, h_self=np.zeros((2, 1, 1)), params=params, e_max=10.0,
+                                  log=lambda *a: None)
+        n_ness = _quadratic_ness(prob["E"], prob["gamma_loss"], prob["gamma_gain"])[0, 0].real
+        if occupation == "ground_state":
+            assert abs(n_ness - n_exact) < 1e-4
+            assert prob["bath_reference"]["occupations"] == pytest.approx([n_ness, n_ness], abs=1e-5)
+        else:
+            assert abs(n_ness - n_exact) > 0.2      # the failure this option fixes (0.38 vs 0.82)
+
+
+def test_core_ground_state_bath_with_hartree_shift():
+    """Static U: the discrete-bath HF is self-consistent and its density is the mean-field steady state."""
+    beta, wn, h0, delta, E = _gapped_problem()
+    U = 0.41
+    terms = core.dd_terms(np.array([[0.0, U], [U, 0.0]]), 1)
+    params = core.resolve_params({"bath_occupation": "ground_state", "bath_modes_per_branch": 3, "bath_n_starts": 4})
+    prob = core.build_problem(beta=beta, wn=wn, h0=h0, delta=delta, blocks=[(0, (0,)), (1, (0,))], terms=terms,
+                              h_self=np.zeros((2, 1, 1)), params=params, e_max=10.0, log=lambda *a: None)
+    n_hf = prob["bath_reference"]["occupations"][0]
+    E_hf = prob["E"].copy()
+    E_hf[0, 0] += U * n_hf
+    n_ness = _quadratic_ness(E_hf, prob["gamma_loss"], prob["gamma_gain"])[0, 0].real
+    assert abs(n_ness - n_hf) < 1e-5
+    assert abs(_ground_state_density(E_hf, 1)[0, 0].real - n_hf) < 1e-8
+    assert 0.3 < n_hf < 0.8
 
 
 def test_core_postprocess_without_self_energy_returns_g0():

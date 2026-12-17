@@ -61,9 +61,19 @@ Model
 - Bath: every gf_struct block's Delta(i w_n) (positive DLR nodes) is fitted by
   ``Delta(z) = sum_l v_l v_l^dag / (z - e_l + i gamma_l)`` with ``n`` occupied (e_l < 0) and ``n`` empty (e_l > 0)
   modes, ``gamma_l >= bath_gamma_min``, matrix couplings v_l (real, or complex when Delta(i w) is not symmetric).
-  Weighted relative least squares, started from per-orbital causal NNLS pole fits. Each mode is one bath site;
-  occupied modes are damped by gain, empty ones by loss (the T = 0 Fermi function). In spin mode only the spin-up
-  blocks are fitted (C3L replicates them); in charge mode (spin-polarized input) all blocks.
+  Weighted relative least squares, started from per-orbital causal NNLS pole fits. Each mode is one bath site.
+  In spin mode only the spin-up blocks are fitted (C3L replicates them); in charge mode (spin-polarized input) all
+  blocks. How the bath is occupied (``bath_occupation``):
+  ``"mode"`` (default): occupied modes are damped by gain, empty ones by loss (the T = 0 Fermi function of each
+  mode). The steady state gives every eigenstate of the impurity + bath the damping-weighted fraction of its
+  occupied-bath character, not f(energy). This is wrong for impurity-like states below (above) the Fermi level that
+  hybridize with empty (occupied) bath states, e.g. a gapped bath: LiH Part A gives n = 0.378 instead of 0.819 per
+  spin at U = 0, for any damping floor and mode count.
+  ``"ground_state"``: real poles (a discrete bath, gamma = 0 in the fit); gain and loss act on the bath sites only and
+  are built from the eigenvectors of the T = 0 restricted HF one-body matrix of the hermitian impurity + bath model
+  (``c3l_core.ground_state_dissipators``, scale ``bath_gamma``). Its HF ground state is then the mean-field steady
+  state (at U = 0 the exact T = 0 density of the fitted bath). Needs a closed-shell HF solution: it raises for a
+  level pinned at the Fermi level (e.g. the half-filled La2CuO4 x2-y2 local moment), where "mode" is the choice.
 - Interaction (``interaction``):
   ``"density_density"`` = exactly what CT-SEG receives: the h_int operator plus the retarded D0(i nu) of the
   Block2Gf at nu = 0, used as an instantaneous density-density interaction including its same-color self term
@@ -84,7 +94,9 @@ workdir ("c3l_work")         problem / result / log / diagnostics files
 bath_modes_per_branch (2 d)  occupied modes (= empty modes) per block of size d
 bath_max_modes_per_branch    with bath_fit_tol: increase the modes up to this number
 bath_fit_tol (None)          target max |Delta_fit - Delta| (Ha) of the adaptive mode count
-bath_gamma_min (1e-3)        damping floor (Ha). Small floors fit gapped baths better but make CCSD harder.
+bath_occupation ("mode")     "mode" | "ground_state" (see Model; use "ground_state" for gapped closed-shell impurities)
+bath_gamma (1e-3)            "ground_state": damping scale of the bath dissipators (Ha)
+bath_gamma_min (1e-3)        "mode": damping floor (Ha). Small floors fit gapped baths better but make CCSD harder.
 bath_e_max (mesh w_max)      bound on |e_l| (Ha)
 bath_n_starts (8), bath_seed (0), bath_max_nfev (4000), bath_weight_floor (1e-3)   least-squares controls
 bath_low_freq (0.2)          |w_n| (Ha) below which the low-frequency fit error is reported

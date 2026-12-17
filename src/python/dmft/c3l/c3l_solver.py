@@ -268,7 +268,8 @@ def _solve_on_root(delta_iw, h0, u_weiss_iw, h_int, c3l_inputs, params, gf_struc
     if params["warm_start"] and "amplitudes" in raw:
         np.savez(amp_path, amplitudes=raw["amplitudes"])
     res = core.postprocess(prob, raw, sigma_infty=params["sigma_infty"])
-    diag = dict(res["diagnostics"], tag=tag, bath=prob["bath"], c3l=rec, bath_fit_seconds=fit_seconds,
+    diag = dict(res["diagnostics"], tag=tag, bath=prob["bath"], bath_occupation=prob["bath_occupation"],
+                bath_reference=prob["bath_reference"], c3l=rec, bath_fit_seconds=fit_seconds,
                 spin_mode=prob["spin_mode"], interaction=params["interaction"], static_u=params["static_u"])
     with open(os.path.join(workdir, f"{tag}.diagnostics.json"), "w") as f:
         json.dump(diag, f, indent=1, default=core._json_default)

@@ -51,7 +51,10 @@ DEFAULTS = {
     "bath_modes_per_branch": None,   # occupied (and empty) modes per gf_struct block; None -> 2 * block size
     "bath_max_modes_per_branch": None,  # with bath_fit_tol: increase the modes up to this number
     "bath_fit_tol": None,            # target max |Delta_fit - Delta| (Ha) for the adaptive mode count
-    "bath_gamma_min": 1.0e-3,        # damping floor of every pseudomode (Ha)
+    "bath_occupation": "mode",       # "mode": each pseudomode filled or empty by the sign of its energy | "ground_state":
+                                     # discrete bath, dissipators that keep the T = 0 HF ground state stationary
+    "bath_gamma": 1.0e-3,            # damping scale of the "ground_state" dissipators (Ha)
+    "bath_gamma_min": 1.0e-3,        # damping floor of every pseudomode (Ha), "mode" only
     "bath_e_max": None,              # bound on |pole energy| (Ha); None -> w_max of the impurity mesh
     "bath_n_starts": 8,              # least-squares starts (first = NNLS-derived guess)
     "bath_seed": 0,
@@ -87,6 +90,7 @@ DEFAULTS = {
 
 _CHOICES = {
     "launcher": ("auto", "inprocess", "subprocess"),
+    "bath_occupation": ("ground_state", "mode"),
     "interaction": ("density_density", "full"),
     "static_u": ("u0", "vloc"),
     "platform": ("cpu", "gpu", "numpy"),
@@ -111,6 +115,8 @@ def resolve_params(user):
         raise ValueError(f"c3l.bath_complex must be \"auto\", true or false (got {p['bath_complex']!r}).")
     if not float(p["bath_gamma_min"]) > 0.0:
         raise ValueError("c3l.bath_gamma_min must be positive: undamped pseudomodes make the Lindblad problem singular.")
+    if not float(p["bath_gamma"]) > 0.0:
+        raise ValueError("c3l.bath_gamma must be positive: an undamped bath makes the Lindblad problem singular.")
     nodes = [float(s) for s in p["homotopy"]]
     if not nodes or nodes[-1] != 1.0 or any(not 0.0 < s <= 1.0 for s in nodes) or sorted(nodes) != nodes:
         raise ValueError(f"c3l.homotopy must be increasing values in (0, 1] ending at 1 (got {p['homotopy']}).")
@@ -172,32 +178,39 @@ class _BlockFit:
     """Least-squares problem of one block, p = [e (M), gamma (M), v_re (M d), v_im (M d, complex only)].
 
     Box bounds keep occupied poles at e <= 0, empty poles at e >= 0, |e| <= e_max and gamma >= gamma_min.
+    ``hermitian``: real poles (gamma = 0, not a parameter), p = [e (M), v_re (M d), v_im (M d, complex only)].
     """
 
-    def __init__(self, w, D, branch, gamma_min, e_max, weight_floor, complex_v):
+    def __init__(self, w, D, branch, gamma_min, e_max, weight_floor, complex_v, hermitian=False):
         self.w = np.asarray(w, dtype=float)                   # positive Matsubara frequencies
         self.D = np.asarray(D, dtype=complex)                 # (nk, d, d)
         self.branch = np.asarray(branch, dtype=float)         # -1 occupied (e < 0), +1 empty (e > 0)
         self.M = self.branch.size
         self.d = self.D.shape[1]
         self.gmin, self.emax, self.cplx = float(gamma_min), float(e_max), bool(complex_v)
+        self.herm = bool(hermitian)
+        self.ng = 0 if self.herm else self.M                  # number of damping parameters
         amp = np.abs(self.D).reshape(len(self.w), -1).max(1)
         self.scale = np.maximum(amp, weight_floor * amp.max())
         nv = self.M * self.d * (2 if self.cplx else 1)
         occ = self.branch < 0
-        self.lower = np.r_[np.where(occ, -self.emax, 0.0), np.full(self.M, self.gmin), np.full(nv, -np.inf)]
-        self.upper = np.r_[np.where(occ, 0.0, self.emax), np.full(self.M, np.inf), np.full(nv, np.inf)]
+        self.lower = np.r_[np.where(occ, -self.emax, 0.0), np.full(self.ng, self.gmin), np.full(nv, -np.inf)]
+        self.upper = np.r_[np.where(occ, 0.0, self.emax), np.full(self.ng, np.inf), np.full(nv, np.inf)]
 
     def unpack(self, p):
-        M, d = self.M, self.d
-        e, gamma = p[:M], p[M:2 * M]
-        v = p[2 * M:2 * M + M * d].reshape(M, d).astype(complex)
+        M, d, o = self.M, self.d, self.M + self.ng
+        e = p[:M]
+        gamma = np.zeros(M) if self.herm else p[M:2 * M]
+        v = p[o:o + M * d].reshape(M, d).astype(complex)
         if self.cplx:
-            v = v + 1j * p[2 * M + M * d:].reshape(M, d)
+            v = v + 1j * p[o + M * d:].reshape(M, d)
         return e, gamma, v
 
     def pack(self, e, gamma, v):
-        parts = [np.asarray(e, dtype=float), np.asarray(gamma, dtype=float), np.real(v).ravel()]
+        parts = [np.asarray(e, dtype=float)]
+        if not self.herm:
+            parts.append(np.asarray(gamma, dtype=float))
+        parts.append(np.real(v).ravel())
         if self.cplx:
             parts.append(np.imag(v).ravel())
         return self.clip(np.concatenate(parts))
@@ -217,8 +230,9 @@ class _BlockFit:
         g = 1.0 / (1j * self.w[:, None] - e[None, :] + 1j * gamma[None, :])        # (nk, M)
         g2 = g * g
         R = v[:, :, None] * v.conj()[:, None, :]                                     # (M, d, d)
-        cols = [np.einsum("kl,lab->klab", g2, R),                                    # d/de_l
-                np.einsum("kl,lab->klab", -1j * g2, R)]                              # d/dgamma_l
+        cols = [np.einsum("kl,lab->klab", g2, R)]                                    # d/de_l
+        if not self.herm:
+            cols.append(np.einsum("kl,lab->klab", -1j * g2, R))                      # d/dgamma_l
         eye = np.eye(d)
         # dR[a,b]/d(vr_{l,c}) = delta_ac conj(v_b) + v_a delta_bc ; d/d(vi) = i delta_ac conj(v_b) - i v_a delta_bc
         t1 = eye[None, :, :, None] * v.conj()[:, None, None, :]                      # (M, c, a, b): delta_ac conj v_b
@@ -282,9 +296,10 @@ def _initial_guess(w, D, n_occ, n_emp, gamma_min, e_max, scale):
 
 
 def fit_block(w, D, n_occ, n_emp, *, gamma_min, e_max, weight_floor=1e-3, complex_v=False, n_starts=8, seed=0,
-              max_nfev=4000):
+              max_nfev=4000, hermitian=False):
     """Fit one block Delta(i w_k) (w_k > 0, shape (nk, d, d)) with n_occ occupied and n_emp empty pseudomodes.
 
+    ``hermitian``: real poles (a discrete bath, gamma = 0) instead of damped pseudomodes.
     Returns dict(e, gamma, v (M, d), branch, cost).
     """
     from scipy.optimize import least_squares
@@ -293,22 +308,23 @@ def fit_block(w, D, n_occ, n_emp, *, gamma_min, e_max, weight_floor=1e-3, comple
     e0, g0, v0, br = _initial_guess(w, D, n_occ, n_emp, gamma_min, e_max,
                                     np.maximum(np.abs(D).reshape(len(w), -1).max(1),
                                                weight_floor * np.abs(D).max()))
-    prob = _BlockFit(w, D, br, gamma_min, e_max, weight_floor, complex_v)
+    prob = _BlockFit(w, D, br, gamma_min, e_max, weight_floor, complex_v, hermitian)
     rng = np.random.default_rng(seed)
     p_guess = prob.pack(e0, g0, v0)
     best = None
     for trial in range(max(1, int(n_starts))):
         p0 = p_guess.copy()
         if trial > 0:
-            M, d = prob.M, prob.d
+            M, d, o = prob.M, prob.d, prob.M + prob.ng
             p0[:M] *= np.exp(rng.normal(0.0, 0.7, M))
-            p0[M:2 * M] = gamma_min + (p0[M:2 * M] - gamma_min) * np.exp(rng.normal(0.0, 1.0, M))
-            vv = p0[2 * M:2 * M + M * d].reshape(M, d)
+            if not prob.herm:
+                p0[M:2 * M] = gamma_min + (p0[M:2 * M] - gamma_min) * np.exp(rng.normal(0.0, 1.0, M))
+            vv = p0[o:o + M * d].reshape(M, d)
             mag = np.abs(vv).max(1, keepdims=True)
             vv = vv * np.exp(rng.normal(0.0, 0.3, vv.shape)) + 0.1 * mag * rng.normal(0.0, 1.0, vv.shape)
-            p0[2 * M:2 * M + M * d] = vv.ravel()
+            p0[o:o + M * d] = vv.ravel()
             if prob.cplx:
-                p0[2 * M + M * d:] = 0.1 * np.repeat(mag, d, axis=1).ravel() * rng.normal(0.0, 1.0, M * d)
+                p0[o + M * d:] = 0.1 * np.repeat(mag, d, axis=1).ravel() * rng.normal(0.0, 1.0, M * d)
             p0 = prob.clip(p0)
         r = least_squares(prob.residual, p0, jac=prob.jacobian, bounds=(prob.lower, prob.upper), method="trf",
                           x_scale="jac", max_nfev=int(max_nfev), xtol=1e-10, ftol=1e-12, gtol=1e-10)
@@ -332,7 +348,8 @@ def matsubara_hermiticity(wn, X):
 
 
 def fit_bath(wn, delta, blocks, *, spin_list, gamma_min, e_max, modes_per_branch=None, max_modes_per_branch=None,
-             fit_tol=None, weight_floor=1e-3, low_freq=0.2, complex_v="auto", n_starts=8, seed=0, max_nfev=4000):
+             fit_tol=None, weight_floor=1e-3, low_freq=0.2, complex_v="auto", n_starts=8, seed=0, max_nfev=4000,
+             hermitian=False):
     """Fit every block of the requested spins. Returns a list of dicts (one per block) with the modes and diagnostics.
 
     ``delta`` has shape (nw, 2, norb, norb) on the frequencies ``wn`` (both signs allowed, only w > 0 are fitted).
@@ -358,7 +375,8 @@ def fit_bath(wn, delta, blocks, *, spin_list, gamma_min, e_max, modes_per_branch
         m_max = int(max_modes_per_branch) if (max_modes_per_branch and fit_tol) else m
         while True:
             res = fit_block(w, D, m, m, gamma_min=gamma_min, e_max=e_max, weight_floor=weight_floor,
-                            complex_v=bool(cplx), n_starts=n_starts, seed=seed + 1000 * ib + m, max_nfev=max_nfev)
+                            complex_v=bool(cplx), n_starts=n_starts, seed=seed + 1000 * ib + m, max_nfev=max_nfev,
+                            hermitian=hermitian)
             fit = delta_on_grid(wn, res["e"], res["gamma"], res["v"])
             err = np.abs(fit - Dfull).reshape(len(wn), -1).max(1)
             res.update(
@@ -468,7 +486,8 @@ def assemble_model(h0, h_self, fits, norb, spin_mode):
 
     spin mode : sites = norb impurity orbitals + bath sites of the spin-0 blocks (C3L replicates them for spin 1).
     charge mode: sites = 2 norb impurity spin-orbitals (P = 2 o + s) + bath sites of all blocks.
-    Occupied modes (e < 0) carry their damping as gain, empty modes (e > 0) as loss: the T = 0 occupation.
+    Occupied modes (e < 0) carry their damping as gain, empty modes (e > 0) as loss: the T = 0 occupation of the
+    "mode" construction. For a discrete (hermitian) fit all dampings are zero; see ground_state_dissipators.
     """
     n_imp = norb if spin_mode == "spin" else 2 * norb
     nb = sum(f["e"].size for f in fits)
@@ -494,6 +513,109 @@ def assemble_model(h0, h_self, fits, norb, spin_mode):
                 loss[k, k] = f["gamma"][l]
             k += 1
     return E, loss, gain
+
+
+def _range_projector(X, rtol=1e-10):
+    """Orthogonal projector onto the column space of X."""
+    if X.shape[1] == 0:
+        return np.zeros((X.shape[0], X.shape[0]), dtype=complex)
+    u, sv, _ = np.linalg.svd(X, full_matrices=False)
+    u = u[:, sv > rtol * max(float(sv.max()), 1e-300)]
+    return u @ u.conj().T
+
+
+def ground_state_dissipators(E_ref, n_imp, gamma, mix=1.0e-6):
+    """Bath-only gain and loss for which the T = 0 ground state of the hermitian one-body matrix E_ref is stationary.
+
+    With the eigenvectors u_k of E_ref, phi_k their bath components, S_occ = span{phi_k: e_k < 0} and
+    S_emp = span{phi_k: e_k >= 0}, the gain is gamma times the projector onto S_emp^perp and the loss gamma times the
+    projector onto S_occ^perp. Both are positive semidefinite, act on the bath sites only and have no matrix element
+    between an occupied and an empty eigenvector of E_ref, so A = -i E_ref - loss - gain is block diagonal in that
+    split and the steady covariance of the quadratic Lindbladian is exactly the projector onto the occupied
+    eigenvectors, for any gamma. (A damping that only depends on the sign of each pseudomode energy gives every
+    eigenvector the damping-weighted fraction of its occupied-bath character instead: wrong for impurity-like
+    states below the Fermi level that hybridize with empty bath states, e.g. in a gapped bath.)
+    ``mix``: a fraction mix of gamma * 1 is added to both, so that the steady state is not exactly pure (C3L rejects
+    covariances whose eigenvalues leave [0, 1] by roundoff); the occupations then deviate by O(mix).
+
+    Returns (loss, gain, info); info["min_relative_damping"] is the smallest <u|loss + gain|u> / (gamma |phi|^2)
+    over the eigenvectors with bath weight (0 would leave a conserved mode, i.e. no unique steady state).
+    """
+    E_ref = np.asarray(E_ref, dtype=complex)
+    n = E_ref.shape[0]
+    lam, U = np.linalg.eigh(0.5 * (E_ref + E_ref.conj().T))
+    B = U[n_imp:]
+    occ = lam < 0.0
+    I = np.eye(n - n_imp)
+    Q_gain = I - _range_projector(B[:, ~occ])
+    Q_loss = I - _range_projector(B[:, occ])
+    loss = np.zeros((n, n), dtype=complex)
+    gain = np.zeros((n, n), dtype=complex)
+    gain[n_imp:, n_imp:] = gamma * ((1.0 - mix) * 0.5 * (Q_gain + Q_gain.conj().T) + mix * I)
+    loss[n_imp:, n_imp:] = gamma * ((1.0 - mix) * 0.5 * (Q_loss + Q_loss.conj().T) + mix * I)
+    wb = np.sum(np.abs(B) ** 2, axis=0)
+    damp = np.real(np.einsum("ik,ij,jk->k", U.conj(), loss + gain, U))
+    has_bath = wb > 1e-12
+    rel = damp[has_bath] / (gamma * wb[has_bath]) if has_bath.any() else np.array([1.0])
+    info = {"n_occupied_states": int(occ.sum()), "n_states": int(n), "gain_rank": int(round(np.trace(Q_gain).real)),
+            "loss_rank": int(round(np.trace(Q_loss).real)), "min_relative_damping": float(rel.min()),
+            "homo": float(lam[occ].max()) if occ.any() else float("nan"),
+            "lumo": float(lam[~occ].min()) if (~occ).any() else float("nan")}
+    return loss, gain, info
+
+
+def _imp_hf_shift(idx, coef, D_imp, norb, spin_mode):
+    """HF potential on the impurity sites of the model for the impurity density matrix D_imp (site basis)."""
+    if spin_mode == "spin":
+        g = spin_blocks_to_so(np.stack([D_imp, D_imp]))
+        F = hf_potential(idx, coef, g)
+        return 0.5 * (F[0::2, 0::2] + F[1::2, 1::2])
+    return hf_potential(idx, coef, D_imp)
+
+
+def hf_ground_state(E, norb, spin_mode, idx, coef, *, occ_guess=None, damping=0.3, max_iter=4000, tol=1e-9):
+    """T = 0 restricted (spin mode) or unrestricted (charge mode) Hartree-Fock of the hermitian impurity + discrete
+    bath model: E + V_HF[D] on the impurity sites, aufbau filling of the eigenvectors below 0 (the Fermi level).
+
+    Returns (E_hf, D_imp, info). Linear mixing of the impurity density matrix with weight 1 - damping, falling back
+    to stronger mixing if the aufbau map oscillates. Raises RuntimeError if no self-consistent aufbau solution is
+    found (an eigenvector at the Fermi level that changes occupation with its own Hartree shift).
+    """
+    n_imp = norb if spin_mode == "spin" else 2 * norb
+    E = np.asarray(E, dtype=complex)
+
+    def aufbau(D):
+        Eh = E.copy()
+        if len(coef):
+            Eh[:n_imp, :n_imp] += _imp_hf_shift(idx, coef, D, norb, spin_mode)
+        lam, U = np.linalg.eigh(0.5 * (Eh + Eh.conj().T))
+        Uo = U[:n_imp, lam < 0.0]
+        return Eh, Uo @ Uo.conj().T, lam
+
+    if not len(coef):
+        Eh, D, lam = aufbau(np.zeros((n_imp, n_imp), dtype=complex))
+        return Eh, D, {"iterations": 0, "residual": 0.0, "mixing": None}
+    if occ_guess is not None and np.min(occ_guess) >= 0.0:
+        occ = np.asarray(occ_guess, dtype=float)
+        D0 = np.diag(occ[0::2]).astype(complex) if spin_mode == "spin" else np.diag(occ).astype(complex)
+    else:
+        D0 = aufbau(np.zeros((n_imp, n_imp), dtype=complex))[1]
+    best = None
+    for alpha in sorted({min(max(1.0 - float(damping), 0.05), 1.0), 0.2, 0.05}, reverse=True):
+        D = D0.copy()
+        for it in range(int(max_iter)):
+            Eh, Dn, lam = aufbau(D)
+            res = float(np.abs(Dn - D).max())
+            if best is None or res < best[0]:
+                best = (res, alpha, it)
+            if res <= tol:
+                # converged: the aufbau projector of E + V_HF[D] reproduces D
+                return Eh, Dn, {"iterations": it, "residual": res, "mixing": alpha,
+                                "gap_at_fermi": float(np.min(np.abs(lam)))}
+            D = (1.0 - alpha) * D + alpha * Dn
+    raise RuntimeError(f"c3l: the T = 0 Hartree-Fock of the discrete bath model has no self-consistent aufbau solution "
+                       f"(smallest density change {best[0]:.2e} at mixing {best[1]}); an impurity-like level sits at "
+                       f"the Fermi level. Use bath_occupation = \"mode\".")
 
 
 #: Parameters the C3L runner needs (copied into the problem file).
@@ -532,18 +654,20 @@ def build_problem(*, beta, wn, h0, delta, blocks, terms, h_self, params, e_max, 
         delta = np.repeat(delta.mean(1, keepdims=True), 2, axis=1)
         h_self = np.repeat(np.asarray(h_self).mean(0, keepdims=True), 2, axis=0)
     log(f"C3L: {norb} impurity orbitals, spin mode \"{spin_mode}\" (max |up - down| of h0, Delta = {dspin:.2e} Ha)")
+    ground = params["bath_occupation"] == "ground_state"
     fits = fit_bath(wn, delta, blocks, spin_list=(0,) if spin_mode == "spin" else (0, 1),
                     gamma_min=float(params["bath_gamma_min"]), e_max=float(e_max),
                     modes_per_branch=params["bath_modes_per_branch"],
                     max_modes_per_branch=params["bath_max_modes_per_branch"], fit_tol=params["bath_fit_tol"],
                     weight_floor=float(params["bath_weight_floor"]), low_freq=float(params["bath_low_freq"]),
                     complex_v=params["bath_complex"], n_starts=int(params["bath_n_starts"]),
-                    seed=int(params["bath_seed"]), max_nfev=int(params["bath_max_nfev"]))
+                    seed=int(params["bath_seed"]), max_nfev=int(params["bath_max_nfev"]), hermitian=ground)
     for f in fits:
         log(f"C3L bath fit: block {f['block']} (spin {f['spin']}, orbitals {list(f['orbitals'])}): "
             f"{f['n_occ']} occupied + {f['n_emp']} empty modes, max |Delta_fit - Delta| = {f['err_max']:.3e} Ha "
             f"(|w_n| < {params['bath_low_freq']} Ha: {f['err_low_max']:.3e}; relative at the lowest w_n "
-            f"{f['err_rel_w0']:.2e}; max |Delta| {f['delta_max']:.3e}), smallest damping {f['gamma_min_fit']:.3e} Ha"
+            f"{f['err_rel_w0']:.2e}; max |Delta| {f['delta_max']:.3e})"
+            + ("" if ground else f", smallest damping {f['gamma_min_fit']:.3e} Ha")
             + (", complex couplings" if f["complex"] else ""))
     E, loss, gain = assemble_model(h0, h_self, fits, norb, spin_mode)
     idx, coef = terms
@@ -551,6 +675,25 @@ def build_problem(*, beta, wn, h0, delta, blocks, terms, h_self, params, e_max, 
         occ_guess = np.clip(np.real(np.asarray(occ_guess, dtype=float)).ravel(), 0.0, 1.0)
         if occ_guess.size != 2 * norb:
             raise ValueError(f"c3l: occupation guess needs {2 * norb} entries (got {occ_guess.size}).")
+    reference = None
+    if ground:
+        # Discrete bath: gain / loss built from the eigenvectors of the HF one-body matrix, so that the HF ground state
+        # of the hermitian model is the mean-field steady state (exact at U = 0); C3L's HF starts from its occupations.
+        n_imp = norb if spin_mode == "spin" else 2 * norb
+        E_hf, D_hf, hf_info = hf_ground_state(E, norb, spin_mode, np.asarray(idx).reshape(-1, 4), np.asarray(coef),
+                                              occ_guess=occ_guess, damping=float(params["hf_damping"]),
+                                              max_iter=int(params["hf_max_iter"]), tol=float(params["hf_tol"]))
+        loss, gain, d_info = ground_state_dissipators(E_hf, n_imp, float(params["bath_gamma"]))
+        occ_hf = np.real(np.diag(D_hf))
+        occ_guess = np.repeat(occ_hf, 2) if spin_mode == "spin" else occ_hf
+        reference = dict(hf_info, **d_info, occupations=occ_guess.tolist(), gamma=float(params["bath_gamma"]))
+        log(f"C3L bath occupation \"ground_state\": discrete-bath HF ({hf_info['iterations']} iterations) occupations "
+            f"{np.round(occ_guess, 5).tolist()}, {d_info['n_occupied_states']} of {d_info['n_states']} states occupied "
+            f"(HOMO {d_info['homo']:+.4f}, LUMO {d_info['lumo']:+.4f} Ha), gain / loss rank {d_info['gain_rank']} / "
+            f"{d_info['loss_rank']}, smallest relative damping {d_info['min_relative_damping']:.2e}")
+        if d_info["min_relative_damping"] < 1e-8:
+            raise ValueError("c3l: bath_occupation = \"ground_state\" leaves an undamped eigenvector (too few bath "
+                             "modes on one side of the Fermi level); increase bath_modes_per_branch.")
     prob = {
         "beta": float(beta), "wn": wn, "n_indices": matsubara_indices(wn, beta), "norb": int(norb),
         "spin_mode": spin_mode, "h0": h0, "h_self": np.asarray(h_self, dtype=complex), "delta": delta,
@@ -558,6 +701,7 @@ def build_problem(*, beta, wn, h0, delta, blocks, terms, h_self, params, e_max, 
         "terms_idx": np.asarray(idx, dtype=np.int64).reshape(-1, 4), "terms_coef": np.asarray(coef, dtype=complex),
         "occ_guess": occ_guess if occ_guess is not None else np.full(2 * norb, -1.0),
         "low_freq": float(params["bath_low_freq"]),
+        "bath_occupation": params["bath_occupation"], "bath_reference": reference,
         "runner": {k: params[k] for k in RUNNER_KEYS},
         "bath": [{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in f.items()
                   if k not in ("e", "gamma", "v", "branch")} for f in fits],
