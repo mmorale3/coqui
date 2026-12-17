@@ -87,14 +87,18 @@ def run_c3l(prob, log=print, amplitudes=None):
     log(f"C3L model: {n_sites} sites ({n_sites - n_imp_sites} pseudomodes), {len(inter.terms)} two-body terms, "
         f"symmetry {spin_mode}")
 
-    # ---- Hartree-Fock reference: restricted (spin mode) GHF started from the covariance of h + Sigma_HF[guess]
+    # ---- Hartree-Fock reference: restricted (spin mode) or unrestricted (charge mode) GHF started from the covariance
+    # of h + Sigma_HF[guess]. bath_occupation = "ground_state" passes the full impurity density matrix of its
+    # discrete-bath HF (dm_guess): then the start is that HF ground state itself (the fixed point of the GHF).
     idx, coef = prob["terms_idx"], prob["terms_coef"]
     occ_guess = np.asarray(prob["occ_guess"], dtype=float)
+    dm_guess = prob.get("dm_guess")
 
     def guess_covariance(occ):
         Eg = np.array(E, copy=True)
         if occ is not None and len(coef):
-            F = core.hf_potential(idx, coef, np.diag(occ.astype(complex)))
+            dm = np.asarray(occ, dtype=complex) if np.ndim(occ) == 2 else np.diag(occ.astype(complex))
+            F = core.hf_potential(idx, coef, dm)
             if spin_mode == "spin":
                 Eg[:norb, :norb] += 0.5 * (F[0::2, 0::2] + F[1::2, 1::2])
             else:
@@ -103,6 +107,8 @@ def run_c3l(prob, log=print, amplitudes=None):
         return spin_lift(cov0) if spin_mode == "spin" else cov0
 
     starts = []
+    if dm_guess is not None:
+        starts.append(("reference", np.asarray(dm_guess, dtype=complex)))
     if occ_guess.min() >= 0.0:
         starts.append(("guess", occ_guess))
     starts += [("noninteracting", None), ("half", np.full(2 * norb, 0.5))]

@@ -180,6 +180,10 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                     :mod:`coqui.dmft.c3l`. It needs no Monte Carlo keys, returns
                     ``Pi_iw = W_iw = Chi_iw = 0`` (use it with ``lattice_solver = "lqsgw"``,
                     ``lqsgw.u_mode = "fixed"``) and has no ``chemical_potential`` search.
+                    Default bath: discrete poles with dissipators that keep the T = 0 HF ground
+                    state stationary (``c3l.bath_occupation = "ground_state"``); local moments get
+                    an unrestricted reference and spin-averaged results (``c3l.hf_reference``,
+                    ``c3l.spin_average``).
                     ``"ebimp"`` = electron-boson coupled cluster (github mmorale3/CC_EDMFT; T = 0,
                     discrete bath + bosonic modes for the retarded U); options in the ``ebimp``
                     sub-table (``[gw_edmft.edmft.impurity.ebimp]``, documented in

@@ -110,7 +110,19 @@ def test_core_params_defaults_and_validation():
         core.resolve_params({"homotopy": [0.5, 0.2, 1.0]})
     with pytest.raises(ValueError, match="gamma_min"):
         core.resolve_params({"bath_gamma_min": 0.0})
-    assert p["bath_occupation"] == "mode"
+    assert p["bath_occupation"] == "ground_state"            # default since the UHF variant (local moments)
+    assert p["hf_reference"] == "auto" and p["spin_average"] == "auto" and p["uhf_moment"] == 1.0
+    with pytest.raises(ValueError, match="hf_reference"):
+        core.resolve_params({"bath_occupation": "mode", "hf_reference": "unrestricted"})
+    with pytest.raises(ValueError, match="hf_reference"):
+        core.resolve_params({"hf_reference": "ghf"})
+    with pytest.raises(ValueError, match="uhf_moment"):
+        core.resolve_params({"uhf_moment": 1.5})
+    assert p["uhf_min_moment"] == 0.5
+    with pytest.raises(ValueError, match="uhf_min_moment"):
+        core.resolve_params({"uhf_min_moment": -0.1})
+    with pytest.raises(ValueError, match="spin_average"):
+        core.resolve_params({"spin_average": "yes"})
     with pytest.raises(ValueError, match="bath_occupation"):
         core.resolve_params({"bath_occupation": "thermal"})
     with pytest.raises(ValueError, match="bath_gamma"):
@@ -339,6 +351,186 @@ def test_core_ground_state_bath_with_hartree_shift():
     assert abs(n_ness - n_hf) < 1e-5
     assert abs(_ground_state_density(E_hf, 1)[0, 0].real - n_hf) < 1e-8
     assert 0.3 < n_hf < 0.8
+
+
+#: One-orbital Anderson model in the local-moment regime: half filling (eps = -U/2), U = 2 Ha against a discrete
+#: particle-hole symmetric bath (2 + 2 poles, Gamma ~ 0.1 Ha). The restricted HF has its impurity level exactly at the
+#: Fermi level; the unrestricted HF carries a moment ~ 0.95.
+_MOMENT = dict(U=2.0, e=np.array([-1.5, -0.4, 0.4, 1.5]), w=np.array([0.05, 0.03, 0.03, 0.05]))
+
+
+def _moment_problem(eps=None, poles=None):
+    U = _MOMENT["U"]
+    e, w = (_MOMENT["e"], _MOMENT["w"]) if poles is None else poles
+    eps = -U / 2 if eps is None else eps
+    beta = 200.0
+    n = np.unique(np.r_[np.arange(0, 30), np.geomspace(30, 2.0e4, 40).astype(int)])
+    n = np.r_[-n[::-1] - 1, n]
+    wn = (2 * n + 1) * np.pi / beta
+    D = (w[None, :] / (1j * wn[:, None] - e[None, :])).sum(1)
+    delta = np.zeros((len(wn), 2, 1, 1), complex)
+    delta[:, 0, 0, 0] = delta[:, 1, 0, 0] = D
+    h0 = np.full((2, 1, 1), eps + 0j)
+    terms = core.dd_terms(np.array([[0.0, U], [U, 0.0]]), 1)
+    return dict(beta=beta, wn=wn, h0=h0, delta=delta, blocks=[(0, (0,)), (1, (0,))], terms=terms,
+                h_self=np.zeros((2, 1, 1)), e_max=10.0, D=D, eps=eps, U=U, e=e, w=w)
+
+
+def _build(P, **params):
+    p = core.resolve_params(dict({"bath_modes_per_branch": P["e"].size // 2, "bath_n_starts": 4}, **params))
+    return core.build_problem(beta=P["beta"], wn=P["wn"], h0=P["h0"], delta=P["delta"], blocks=P["blocks"],
+                              terms=P["terms"], h_self=P["h_self"], params=p, e_max=P["e_max"], log=lambda *a: None)
+
+
+def _hf_matrix(prob):
+    """E + V_HF[reference density matrix] on the impurity sites (charge or spin mode)."""
+    E = prob["E"].copy()
+    dm = prob["dm_guess"]
+    F = core.hf_potential(prob["terms_idx"], prob["terms_coef"], dm)
+    if prob["spin_mode"] == "spin":
+        n = int(prob["norb"])
+        E[:n, :n] += 0.5 * (F[0::2, 0::2] + F[1::2, 1::2])
+    else:
+        E[:F.shape[0], :F.shape[0]] += F
+    return E
+
+
+def test_core_unrestricted_hf_finds_the_local_moment_where_the_restricted_one_fails():
+    P = _moment_problem()
+    with pytest.raises(RuntimeError, match="no self-consistent aufbau solution"):
+        _build(P, hf_reference="restricted")
+    for href in ("auto", "unrestricted"):
+        prob = _build(P, hf_reference=href)
+        ref = prob["bath_reference"]
+        assert prob["spin_mode"] == "charge" and ref["kind"] == "unrestricted" and prob["spin_average"] is True
+        assert (ref["restricted_failure"] is not None) == (href == "auto")
+        occ = np.array(ref["occupations"])
+        assert abs(occ.sum() - 1.0) < 1e-8 and ref["moment"] > 0.9          # half filling, polarized
+        assert ref["spin_mode_splitting"] > 1e-3
+        # the spin-1 bath is a copy of the spin-0 bath (a spin-symmetric problem stays exactly symmetric)
+        assert prob["bath"][1]["replica_of_block"] == prob["bath"][0]["block"]
+        sites = core.charge_mode_spin_sites([{"spin": b["spin"], "e": np.array(m["e"])}
+                                             for b, m in zip(prob["bath"], prob["bath_modes"])], 1)
+        E = prob["E"]
+        assert np.allclose(E[np.ix_(sites[0], sites[0])], E[np.ix_(sites[1], sites[1])], atol=1e-14)
+        # the HF density is the aufbau ground state of its own HF matrix
+        E_hf = _hf_matrix(prob)
+        assert np.abs(_ground_state_density(E_hf, 2) - prob["dm_guess"]).max() < 1e-8
+    # the seed sign picks the member of the doublet
+    prob = _build(P, uhf_moment=-1.0)
+    occ = np.array(prob["bath_reference"]["occupations"])
+    assert occ[1] - occ[0] > 0.9
+
+
+def test_core_unrestricted_dissipators_make_the_uhf_ground_state_stationary():
+    for eps in (None, -0.7):
+        P = _moment_problem(eps=eps)
+        prob = _build(P)
+        E_hf = _hf_matrix(prob)
+        loss, gain = prob["gamma_loss"], prob["gamma_gain"]
+        n_imp = 2
+        assert np.abs(loss[:n_imp]).max() == 0.0 and np.abs(gain[:, :n_imp]).max() == 0.0      # bath only
+        sites = core.charge_mode_spin_sites([{"spin": b["spin"], "e": np.array(m["e"])}
+                                             for b, m in zip(prob["bath"], prob["bath_modes"])], 1)
+        for X in (loss, gain, E_hf):
+            assert np.abs(X[np.ix_(sites[0], sites[1])]).max() == 0.0                         # spin diagonal
+        P_occ = _ground_state_density(E_hf, E_hf.shape[0])
+        ness = _quadratic_ness(E_hf, loss, gain)
+        assert np.abs(ness - P_occ).max() < 1e-4
+        assert np.abs(ness[:n_imp, :n_imp] - prob["dm_guess"]).max() < 1e-4
+        # and exactly so without the 1e-6 admixture
+        l0, g0, _ = core.collinear_ground_state_dissipators(E_hf, sites, 1, 1e-3, mix=0.0)
+        assert np.abs(_quadratic_ness(E_hf, l0, g0) - P_occ).max() < 1e-9
+
+
+def test_core_unrestricted_reference_without_a_moment_falls_back_to_restricted():
+    """A closed-shell problem (gapped bath, moderate U): the unrestricted HF loses its seed moment, and the restricted
+    reference (spin mode) is used, since C3L's charge mode cannot take exactly degenerate up / down modes."""
+    beta, wn, h0, delta, E = _gapped_problem()
+    U = 0.41
+    terms = core.dd_terms(np.array([[0.0, U], [U, 0.0]]), 1)
+    params = core.resolve_params({"bath_modes_per_branch": 3, "bath_n_starts": 4, "hf_reference": "unrestricted"})
+    prob = core.build_problem(beta=beta, wn=wn, h0=h0, delta=delta, blocks=[(0, (0,)), (1, (0,))], terms=terms,
+                              h_self=np.zeros((2, 1, 1)), params=params, e_max=10.0, log=lambda *a: None)
+    assert prob["spin_mode"] == "spin" and prob["bath_reference"]["kind"] == "restricted"
+    assert prob["spin_average"] is False
+    # "auto" on the same problem: restricted directly
+    params = core.resolve_params({"bath_modes_per_branch": 3, "bath_n_starts": 4})
+    prob2 = core.build_problem(beta=beta, wn=wn, h0=h0, delta=delta, blocks=[(0, (0,)), (1, (0,))], terms=terms,
+                               h_self=np.zeros((2, 1, 1)), params=params, e_max=10.0, log=lambda *a: None)
+    assert prob2["spin_mode"] == "spin"
+    assert prob2["bath_reference"]["occupations"] == pytest.approx(prob["bath_reference"]["occupations"], abs=1e-8)
+
+
+def test_core_weak_moment_of_a_metallic_bath_falls_back_to_mode():
+    """Half-filled impurity in a metallic (semicircle) bath: the particle-hole symmetric discrete fit (3 + 3 poles)
+    has a level exactly at the Fermi level, so the restricted HF fails, and the unrestricted HF only finds a weak
+    moment (~0.18, HF gap ~ 1e-3 Ha) on which CCSD does not converge: "auto" falls back to "mode" (the old default).
+    An explicit "unrestricted" keeps the weak-moment reference."""
+    wn = _grid()
+    D = _semicircle_delta(wn)
+    delta = np.zeros((len(wn), 2, 1, 1), complex)
+    delta[:, 0, 0, 0] = delta[:, 1, 0, 0] = D
+    U = 1.0
+    kw = dict(beta=100.0, wn=wn, h0=np.full((2, 1, 1), -U / 2 + 0j), delta=delta, blocks=[(0, (0,)), (1, (0,))],
+              terms=core.dd_terms(np.array([[0.0, U], [U, 0.0]]), 1), h_self=np.zeros((2, 1, 1)), e_max=5.0,
+              log=lambda *a: None)
+    base = {"bath_modes_per_branch": 3, "bath_gamma_min": 1e-2, "bath_n_starts": 4}
+    prob = core.build_problem(params=core.resolve_params(base), **kw)
+    assert prob["bath_occupation"] == "mode" and prob["spin_mode"] == "spin" and prob["bath_reference"] is None
+    assert "uhf_min_moment" in prob["bath_fallback"] and prob["spin_average"] is False
+    prob = core.build_problem(params=core.resolve_params(dict(base, hf_reference="unrestricted")), **kw)
+    assert prob["bath_occupation"] == "ground_state" and prob["spin_mode"] == "charge"
+    assert 1e-3 < prob["bath_reference"]["moment"] < 0.5 and prob["bath_fallback"] is None
+    # a smaller threshold accepts the weak moment in "auto" as well
+    prob = core.build_problem(params=core.resolve_params(dict(base, uhf_min_moment=0.1)), **kw)
+    assert prob["bath_reference"]["kind"] == "unrestricted" and prob["spin_average"] is True
+
+
+def _fake_raw(prob, sigma_up, sigma_dn, occ_up, occ_dn):
+    """raw C3L output of a charge-mode one-orbital problem with given (frequency-independent) self-energies."""
+    wn = prob["wn"]
+    nw = len(wn)
+    sig = np.zeros((nw, 2, 2), complex)
+    sig[:, 0, 0], sig[:, 1, 1] = sigma_up, sigma_dn
+    D = prob["delta"][:, 0, 0, 0]
+    G = np.zeros_like(sig)
+    G[:, 0, 0] = 1.0 / (1j * wn - prob["h0"][0, 0, 0] - D - sigma_up)
+    G[:, 1, 1] = 1.0 / (1j * wn - prob["h0"][1, 0, 0] - D - sigma_dn)
+    hyb = np.zeros_like(sig)
+    hyb[:, 0, 0] = hyb[:, 1, 1] = D
+    return {"self_energy": sig, "green": G, "hybridization": hyb, "cov_imp": np.diag([occ_up, occ_dn]).astype(complex)}
+
+
+def test_core_spin_average_is_a_no_op_on_a_paramagnetic_solution_and_obeys_dyson():
+    P = _moment_problem()
+    prob = _build(P)
+    assert prob["spin_average"] and prob["spin_mode"] == "charge"
+    wn = prob["wn"]
+    U = P["U"]
+    # paramagnetic input: nothing changes except the bookkeeping
+    s_pm = U * 0.5 + 0.3 / (1j * wn)
+    raw = _fake_raw(prob, s_pm, s_pm, 0.5, 0.5)
+    ref = core.postprocess(dict(prob, spin_average=False), raw)
+    avg = core.postprocess(prob, raw)
+    for key in ("G", "G0", "G_pm", "Sigma_dyn", "Sigma_infty", "occupations", "density_matrix"):
+        assert np.abs(np.asarray(avg[key]) - np.asarray(ref[key])).max() < 1e-12, key
+    assert avg["diagnostics"]["spin_average_moment"] == 0.0
+    # polarized input: the averaged G is the mean of G_up and G_down, and Sigma follows from Dyson's equation
+    raw = _fake_raw(prob, U * 0.05 + 0j * wn, U * 0.95 + 0j * wn, 0.95, 0.05)
+    pol = core.postprocess(dict(prob, spin_average=False), raw)
+    avg = core.postprocess(prob, raw)
+    G_mean = 0.5 * (pol["G"][:, 0] + pol["G"][:, 1])
+    for s in (0, 1):
+        assert np.abs(avg["G"][:, s] - G_mean).max() < 1e-14
+        sig_tot = avg["Sigma_dyn"][:, s] + avg["Sigma_infty"][s][None]
+        G_dyson = np.linalg.inv(1j * wn[:, None, None] - prob["h0"][s][None] - prob["delta"][:, s] - sig_tot)
+        assert np.abs(G_dyson - avg["G"][:, s]).max() < 1e-12
+    assert np.allclose(avg["occupations"], 0.5) and avg["diagnostics"]["spin_average_moment"] == pytest.approx(0.9)
+    assert np.allclose(avg["Sigma_infty"][0], 0.5 * U) and np.allclose(avg["density_matrix"], 0.5 * np.eye(2))
+    assert avg["diagnostics"]["occupations_up_polarized"] == pytest.approx([0.95])
+    # the averaged self-energy is dynamical (a local moment's 1 / i w pole), not a static split
+    assert np.abs(avg["Sigma_dyn"][:, 0, 0, 0]).max() > 0.1
 
 
 def test_core_postprocess_without_self_energy_returns_g0():
@@ -579,6 +771,108 @@ def test_coqui_c3l_dd_interaction_matches_the_ctseg_h_int():
 
 
 # ==========================================================================
+# C3L runner tier (numpy + C3L, no coqui / triqs): C3L importable here or given by COQUI_C3L_PYTHON
+# ==========================================================================
+
+def _run_c3l_direct(prob, tmp_path):
+    """Raw C3L output of a problem dict: in-process if ``import c3l`` works, else c3l_runner.py in COQUI_C3L_PYTHON."""
+    import subprocess
+    import sys
+    runner_path = pathlib.Path(__file__).resolve().parents[1] / "c3l" / "c3l_runner.py"
+    if importlib.util.find_spec("c3l") is not None:
+        spec = importlib.util.spec_from_file_location("_c3l_runner_standalone", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(runner_path.parent))
+        try:
+            spec.loader.exec_module(runner)
+        finally:
+            sys.path.remove(str(runner_path.parent))
+        return runner.run_c3l(prob, log=lambda *a: None)
+    python = os.environ.get("COQUI_C3L_PYTHON")
+    if not python:
+        pytest.skip("C3L is neither importable nor given by COQUI_C3L_PYTHON")
+    import json
+    pin, pout = tmp_path / "p.npz", tmp_path / "r.npz"
+    core.save_problem(str(pin), prob)
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
+    env.update(PYTHONNOUSERSITE="1", JAX_PLATFORMS="cpu")
+    rc = subprocess.call([python, str(runner_path), str(pin), str(pout)], env=env, cwd=str(tmp_path),
+                         stdout=open(tmp_path / "runner.log", "w"), stderr=subprocess.STDOUT)
+    assert rc == 0, (tmp_path / "runner.log").read_text()[-3000:]
+    with np.load(pout, allow_pickle=False) as z:
+        rec = json.loads(str(z["__record__"]))
+        raw = {k: z[k] for k in z.files if k != "__record__"}
+    return raw, rec
+
+
+def _ed_green(h1, U, wn, imp=(0, 1), tol=1e-8):
+    """T = 0 exact diagonalization of H = sum h1[p, q] c+_p c_q + U n_imp0 n_imp1 (grand canonical, mu = 0 inside h1).
+    Returns G(i w_n) of the impurity spin-orbitals ``imp`` averaged over the (degenerate) ground manifold, the
+    occupations and the degeneracy."""
+    n = h1.shape[0]
+    states = np.arange(1 << n)
+    c = []
+    for p in range(n):
+        op = np.zeros((1 << n, 1 << n))
+        occ = ((states >> p) & 1) == 1
+        sign = np.array([(-1.0) ** bin(int(x) & ((1 << p) - 1)).count("1") for x in states])
+        op[states[occ] ^ (1 << p), states[occ]] = sign[occ]
+        c.append(op)
+    H = sum(h1[p, q] * c[p].T @ c[q] for p in range(n) for q in range(n) if h1[p, q] != 0.0)
+    H = H + U * (c[imp[0]].T @ c[imp[0]]) @ (c[imp[1]].T @ c[imp[1]])
+    E, V = np.linalg.eigh(H)
+    ground = np.flatnonzero(E < E[0] + tol)
+    G = np.zeros((len(wn), len(imp)), complex)
+    occ = np.zeros(len(imp))
+    for g in ground:
+        for i, p in enumerate(imp):
+            a = V.T @ (c[p].T @ V[:, g])
+            b = V.T @ (c[p] @ V[:, g])
+            G[:, i] += ((np.abs(a) ** 2)[None] / (1j * wn[:, None] - (E - E[0])[None])).sum(1)
+            G[:, i] += ((np.abs(b) ** 2)[None] / (1j * wn[:, None] + (E - E[0])[None])).sum(1)
+            occ[i] += np.sum(np.abs(b) ** 2)
+    return G / len(ground), occ / len(ground), len(ground)
+
+
+def test_c3l_local_moment_unrestricted_spin_average_matches_ed(tmp_path):
+    """One-orbital Anderson model in the local-moment regime (U = 2 Ha, Gamma ~ 0.1 Ha, half filling, 2 + 2 discrete
+    poles that the hermitian fit reproduces exactly). The restricted HF has no aufbau solution; "auto" builds the
+    unrestricted reference, C3L solves the polarized doublet member in charge mode and the spin average is compared
+    with the T = 0 ED average over the doublet. (numpy kernels: ~1.5 min; JAX: seconds.)"""
+    P = _moment_problem()
+    platform = "cpu" if importlib.util.find_spec("jax") is not None or os.environ.get("COQUI_C3L_PYTHON") else "numpy"
+    prob = _build(P, platform=platform)
+    assert prob["spin_mode"] == "charge" and prob["spin_average"]
+    raw, rec = _run_c3l_direct(prob, tmp_path)
+    res = core.postprocess(prob, raw)
+    e, w, eps, U, wn = P["e"], P["w"], P["eps"], P["U"], P["wn"]
+    h1 = np.zeros((2 + 2 * e.size,) * 2)
+    h1[0, 0] = h1[1, 1] = eps
+    for l in range(e.size):
+        for s in (0, 1):
+            k = 2 + 2 * l + s
+            h1[k, k], h1[s, k], h1[k, s] = e[l], np.sqrt(w[l]), np.sqrt(w[l])
+    G_ed, occ_ed, degeneracy = _ed_green(h1, U, wn)
+    assert degeneracy == 2 and np.allclose(occ_ed, 0.5)
+    G_ed = G_ed.mean(1)
+    pos = wn > 0
+    i0 = int(np.argmin(np.where(pos, wn, np.inf)))
+    G = res["G"][:, 0, 0, 0]
+    sig = res["Sigma_dyn"][:, 0, 0, 0] + res["Sigma_infty"][0, 0, 0]
+    sig_ed = 1j * wn - eps - P["D"] - 1.0 / G_ed
+    dG = float(np.abs(G - G_ed)[pos].max() / np.abs(G_ed[pos]).max())
+    print(f"\n[C3L local moment] moment {res['diagnostics']['spin_average_moment']:.4f}, occ {res['occupations'][0]}, "
+          f"dG {dG:.2e}, Sigma(iw0) {sig[i0]:.4f} vs ED {sig_ed[i0]:.4f}, HF occupations {rec['hf_occupations']}")
+    assert rec["hf_occupations"][0] - rec["hf_occupations"][1] > 0.9          # C3L kept the broken-symmetry reference
+    assert res["diagnostics"]["spin_average_moment"] > 0.8
+    assert np.allclose(res["occupations"], 0.5, atol=1e-6)
+    assert np.abs(res["G"][:, 0] - res["G"][:, 1]).max() == 0.0
+    assert dG < 2e-2
+    assert abs(sig[i0] - sig_ed[i0]) < 0.05 * abs(sig_ed[i0])
+    assert abs(G[i0].real) < 1e-6 * abs(G[i0])                                 # particle-hole symmetry survives
+
+
+# ==========================================================================
 # C3L tier (coqui + triqs + C3L)
 # ==========================================================================
 
@@ -591,13 +885,14 @@ def _c3l_params(tmp_path, **extra):
     return p
 
 
-def test_c3l_u0_single_orbital_gives_g0(tmp_path):
+@pytest.mark.parametrize("occupation", ["ground_state", "mode"])
+def test_c3l_u0_single_orbital_gives_g0(tmp_path, occupation):
     _need_coqui()
     import json
     P = _triqs_problem(U=0.0)
     from coqui.dmft.c3l import solve_c3l_imp
     res = solve_c3l_imp(P["delta"], P["h0"], P["u_weiss"], P["h_int"], c3l_inputs={"name": "u0"},
-                        c3l=_c3l_params(tmp_path))
+                        c3l=_c3l_params(tmp_path, bath_occupation=occupation))
     G0 = 1.0 / (1j * P["wn"] - 0.1 - P["D"])
     diag = json.loads(res["c3l_diagnostics"])
     print("\n[C3L U=0] diagnostics:", {k: diag[k] for k in ("sigma_max_abs", "delta_pm_err_max",
@@ -606,26 +901,37 @@ def test_c3l_u0_single_orbital_gives_g0(tmp_path):
         assert np.abs(res["Sigma_iw"][name].data).max() < 1e-8
         assert np.abs(res["Sigma_infty"][0]).max() < 1e-8
         assert np.abs(res["G_iw"][name].data[:, 0, 0] - G0).max() < 1e-8
-    # the PM Green function itself equals G0 to the accuracy of the bath fit
+    # the PM Green function itself equals G0 to the accuracy of the bath fit ("ground_state": plus the O(bath_gamma)
+    # dissipators added to the discrete fit)
     fit_err = diag["bath"][0]["err_max"]
-    assert diag["delta_pm_err_max"] < 1.01 * fit_err + 1e-12
-    assert diag["g_pm_minus_g_max"] < 20.0 * fit_err
+    if occupation == "mode":
+        assert diag["delta_pm_err_max"] < 1.01 * fit_err + 1e-12
+        assert diag["g_pm_minus_g_max"] < 20.0 * fit_err
+    else:
+        assert diag["delta_pm_err_max"] < fit_err + 0.02 * diag["bath"][0]["delta_max"]
+        assert diag["g_pm_minus_g_max"] < 20.0 * diag["delta_pm_err_max"]
 
 
-def test_c3l_half_filled_anderson_model(tmp_path):
-    """U = 1 Ha, h0 = -U/2, semicircle bath: particle-hole symmetry (n = 1/2, Re G = 0, Sigma_inf = U/2)."""
+@pytest.mark.parametrize("occupation", ["ground_state", "mode"])
+def test_c3l_half_filled_anderson_model(tmp_path, occupation):
+    """U = 1 Ha, h0 = -U/2, semicircle bath: particle-hole symmetry (n = 1/2, Re G = 0, Sigma_inf = U/2).
+    "ground_state": the particle-hole symmetric discrete bath has a level at the Fermi level and the unrestricted HF
+    only a weak moment, so "auto" falls back to "mode" (see test_core_weak_moment_of_a_metallic_bath_falls_back_to_mode;
+    CCSD on the weak-moment UHF reference does not converge)."""
     _need_coqui()
     import json
     U = 1.0
     P = _triqs_problem(U=U, h0_val=-U / 2)
     from coqui.dmft.c3l import solve_c3l_imp
     res = solve_c3l_imp(P["delta"], P["h0"], P["u_weiss"], P["h_int"], c3l_inputs={"name": "and"},
-                        c3l=_c3l_params(tmp_path))
+                        c3l=_c3l_params(tmp_path, bath_occupation=occupation))
     diag = json.loads(res["c3l_diagnostics"])
     i0 = int(np.argmin(np.abs(P["wn"] - np.pi / P["beta"])))
     sig0 = res["Sigma_iw"]["up_0"].data[i0, 0, 0]
     print(f"\n[C3L Anderson U=1] n = {res['orbital_occupations']['up_0']}, Sigma_inf = {res['Sigma_infty'][0]}, "
           f"Sigma(iw0) = {sig0}, |Sigma_inf(hf) - tail| = {diag['sigma_infty_hf_minus_tail']:.2e}")
+    if occupation == "ground_state":
+        assert diag["bath_occupation"] == "mode" and diag["bath_fallback"] is not None
     assert abs(res["orbital_occupations"]["up_0"][0] - 0.5) < 1e-3
     assert abs(res["Sigma_infty"][0][0, 0] - U * res["orbital_occupations"]["down_0"][0]) < 1e-10
     assert diag["sigma_infty_hf_minus_tail"] < 1e-6

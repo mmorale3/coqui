@@ -64,16 +64,31 @@ Model
   Weighted relative least squares, started from per-orbital causal NNLS pole fits. Each mode is one bath site.
   In spin mode only the spin-up blocks are fitted (C3L replicates them); in charge mode (spin-polarized input) all
   blocks. How the bath is occupied (``bath_occupation``):
-  ``"mode"`` (default): occupied modes are damped by gain, empty ones by loss (the T = 0 Fermi function of each
-  mode). The steady state gives every eigenstate of the impurity + bath the damping-weighted fraction of its
+  ``"ground_state"`` (default): real poles (a discrete bath, gamma = 0 in the fit); gain and loss act on the bath
+  sites only and are built from the eigenvectors of the T = 0 HF one-body matrix of the hermitian impurity + bath
+  model (``c3l_core.ground_state_dissipators``, scale ``bath_gamma``). Its HF ground state is then the mean-field
+  steady state (at U = 0 the exact T = 0 density of the fitted bath). The HF reference (``hf_reference``):
+  ``"restricted"`` = closed shell, spin mode; ``"unrestricted"`` = spin-polarized (collinear) UHF in charge mode,
+  seeded with a moment ``uhf_moment`` = n_up - n_down per impurity orbital; for a spin-symmetric input the spin-up
+  bath is copied to spin down, so the model stays exactly symmetric and only the reference breaks the symmetry;
+  ``"auto"`` (default) = restricted, and unrestricted when the restricted aufbau has no solution (an impurity level
+  pinned at the Fermi level: a local moment, e.g. the half-filled La2CuO4 x2-y2 orbital). If that unrestricted
+  moment is below ``uhf_min_moment`` (0.5), the level at the Fermi level is not a local moment but a degeneracy of
+  the metallic discrete bath (with n + n poles and one orbital, a particle-hole symmetric bath always has a zero
+  mode); its HF gap is tiny and CCSD does not converge on it, so "auto" falls back to ``"mode"`` for that solve
+  (logged, ``bath_fallback`` in the diagnostics). An explicitly unrestricted solution that loses its moment falls back
+  to the restricted reference. The gain / loss of the unrestricted reference are
+  spin diagonal, and the up / down normal modes C3L builds are no longer degenerate (C3L's charge mode fails on
+  exactly degenerate ones); the smallest relative splitting is logged (``spin_mode_splitting`` in the diagnostics).
+  A broken-symmetry reference represents one member of the local-moment doublet: with ``spin_average`` ("auto" =
+  for an unrestricted reference of a spin-symmetric input) the results are its paramagnetic projection,
+  G = (G_up + G_down) / 2, Sigma from Dyson's equation with that G, Sigma_infty / occupations / density matrix
+  averaged; ``spin_average_moment`` in the diagnostics is the moment before averaging.
+  ``"mode"``: damped pseudomodes; occupied modes are damped by gain, empty ones by loss (the T = 0 Fermi function of
+  each mode). The steady state gives every eigenstate of the impurity + bath the damping-weighted fraction of its
   occupied-bath character, not f(energy). This is wrong for impurity-like states below (above) the Fermi level that
   hybridize with empty (occupied) bath states, e.g. a gapped bath: LiH Part A gives n = 0.378 instead of 0.819 per
-  spin at U = 0, for any damping floor and mode count.
-  ``"ground_state"``: real poles (a discrete bath, gamma = 0 in the fit); gain and loss act on the bath sites only and
-  are built from the eigenvectors of the T = 0 restricted HF one-body matrix of the hermitian impurity + bath model
-  (``c3l_core.ground_state_dissipators``, scale ``bath_gamma``). Its HF ground state is then the mean-field steady
-  state (at U = 0 the exact T = 0 density of the fitted bath). Needs a closed-shell HF solution: it raises for a
-  level pinned at the Fermi level (e.g. the half-filled La2CuO4 x2-y2 local moment), where "mode" is the choice.
+  spin at U = 0, for any damping floor and mode count. The reference is C3L's own HF (restricted in spin mode).
 - Interaction (``interaction``):
   ``"density_density"`` = exactly what CT-SEG receives: the h_int operator plus the retarded D0(i nu) of the
   Block2Gf at nu = 0, used as an instantaneous density-density interaction including its same-color self term
@@ -94,8 +109,14 @@ workdir ("c3l_work")         problem / result / log / diagnostics files
 bath_modes_per_branch (2 d)  occupied modes (= empty modes) per block of size d
 bath_max_modes_per_branch    with bath_fit_tol: increase the modes up to this number
 bath_fit_tol (None)          target max |Delta_fit - Delta| (Ha) of the adaptive mode count
-bath_occupation ("mode")     "mode" | "ground_state" (see Model; use "ground_state" for gapped closed-shell impurities)
+bath_occupation ("ground_state")  "ground_state" | "mode" (see Model)
 bath_gamma (1e-3)            "ground_state": damping scale of the bath dissipators (Ha)
+hf_reference ("auto")        "ground_state": "auto" | "restricted" | "unrestricted" (see Model)
+uhf_moment (1.0)             n_up - n_down per impurity orbital of the unrestricted HF seed (number or norb list;
+                             the sign picks the doublet member)
+uhf_min_moment (0.5)         "auto": smallest unrestricted moment accepted as a local moment (else "mode")
+spin_average ("auto")        paramagnetic projection of the results: "auto" (unrestricted reference and spin-symmetric
+                             input, i.e. a paramagnetic loop) | true | false
 bath_gamma_min (1e-3)        "mode": damping floor (Ha). Small floors fit gapped baths better but make CCSD harder.
 bath_e_max (mesh w_max)      bound on |e_l| (Ha)
 bath_n_starts (8), bath_seed (0), bath_max_nfev (4000), bath_weight_floor (1e-3)   least-squares controls
@@ -105,11 +126,12 @@ interaction ("density_density")  "density_density" | "full"
 static_u ("u0")              "u0" | "vloc"
 platform ("cpu")             "cpu" | "gpu" (JAX solvers) | "numpy" (C3L reference kernels)
 rank ("S13")                 response space "S13" | "S135"
-spin_mode ("auto")           "auto" (spin if h0, Delta are spin symmetric within spin_tol) | "spin" | "charge".
-                             Spin mode solves spin up and symmetrizes the input; charge mode (spin-polarized
-                             input) fails in C3L for exactly spin-degenerate input (degenerate normal modes)
+spin_mode ("auto")           "auto" (spin if h0, Delta are spin symmetric within spin_tol and the reference is
+                             restricted) | "spin" | "charge". Spin mode solves spin up and symmetrizes the input;
+                             charge mode (spin-polarized input or unrestricted reference) fails in C3L for an exactly
+                             spin-degenerate problem with a restricted reference (degenerate normal modes)
 spin_tol (1e-8)
-hf_guess ("auto")            start of the restricted HF: "auto"/"lattice" (local occupations of the lattice G),
+hf_guess ("auto")            start of the HF: "auto"/"lattice" (local occupations of the lattice G),
                              "noninteracting", "half", or 2 norb occupations (order 2 o + s); the runner falls back
                              to the noninteracting and half-filled starts
 hf_damping (0.3), hf_max_iter (4000), hf_tol (1e-9)

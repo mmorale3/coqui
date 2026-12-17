@@ -51,9 +51,16 @@ DEFAULTS = {
     "bath_modes_per_branch": None,   # occupied (and empty) modes per gf_struct block; None -> 2 * block size
     "bath_max_modes_per_branch": None,  # with bath_fit_tol: increase the modes up to this number
     "bath_fit_tol": None,            # target max |Delta_fit - Delta| (Ha) for the adaptive mode count
-    "bath_occupation": "mode",       # "mode": each pseudomode filled or empty by the sign of its energy | "ground_state":
-                                     # discrete bath, dissipators that keep the T = 0 HF ground state stationary
+    "bath_occupation": "ground_state",  # "ground_state": discrete bath, dissipators that keep the T = 0 HF ground state
+                                     # stationary | "mode": each pseudomode filled or empty by the sign of its energy
     "bath_gamma": 1.0e-3,            # damping scale of the "ground_state" dissipators (Ha)
+    "hf_reference": "auto",          # "ground_state" HF: "auto" (restricted; unrestricted if the restricted aufbau has
+                                     # no solution, e.g. a local moment) | "restricted" | "unrestricted"
+    "uhf_moment": 1.0,               # n_up - n_down of the unrestricted HF seed per impurity orbital (number or list)
+    "uhf_min_moment": 0.5,           # "auto": smallest UHF moment taken as a local moment; below it (a level at the
+                                     # Fermi level of a metallic discrete bath) the solve falls back to "mode"
+    "spin_average": "auto",          # paramagnetic projection of the results: "auto" (if the reference is unrestricted
+                                     # and the input spin symmetric) | true | false
     "bath_gamma_min": 1.0e-3,        # damping floor of every pseudomode (Ha), "mode" only
     "bath_e_max": None,              # bound on |pole energy| (Ha); None -> w_max of the impurity mesh
     "bath_n_starts": 8,              # least-squares starts (first = NNLS-derived guess)
@@ -91,6 +98,8 @@ DEFAULTS = {
 _CHOICES = {
     "launcher": ("auto", "inprocess", "subprocess"),
     "bath_occupation": ("ground_state", "mode"),
+    "hf_reference": ("auto", "restricted", "unrestricted"),
+    "spin_average": ("auto", True, False),
     "interaction": ("density_density", "full"),
     "static_u": ("u0", "vloc"),
     "platform": ("cpu", "gpu", "numpy"),
@@ -117,6 +126,15 @@ def resolve_params(user):
         raise ValueError("c3l.bath_gamma_min must be positive: undamped pseudomodes make the Lindblad problem singular.")
     if not float(p["bath_gamma"]) > 0.0:
         raise ValueError("c3l.bath_gamma must be positive: an undamped bath makes the Lindblad problem singular.")
+    if p["bath_occupation"] == "mode" and p["hf_reference"] == "unrestricted":
+        raise ValueError("c3l.hf_reference = \"unrestricted\" needs bath_occupation = \"ground_state\" (with "
+                         "\"mode\" the reference is C3L's own HF: restricted in spin mode, unrestricted in charge "
+                         "mode).")
+    m = np.atleast_1d(np.asarray(p["uhf_moment"], dtype=float))
+    if m.ndim != 1 or not np.all(np.isfinite(m)) or np.any(np.abs(m) > 1.0):
+        raise ValueError(f"c3l.uhf_moment must be a number or a list of numbers in [-1, 1] (got {p['uhf_moment']!r}).")
+    if not 0.0 <= float(p["uhf_min_moment"]) <= 1.0:
+        raise ValueError(f"c3l.uhf_min_moment must lie in [0, 1] (got {p['uhf_min_moment']!r}).")
     nodes = [float(s) for s in p["homotopy"]]
     if not nodes or nodes[-1] != 1.0 or any(not 0.0 < s <= 1.0 for s in nodes) or sorted(nodes) != nodes:
         raise ValueError(f"c3l.homotopy must be increasing values in (0, 1] ending at 1 (got {p['homotopy']}).")
@@ -564,6 +582,53 @@ def ground_state_dissipators(E_ref, n_imp, gamma, mix=1.0e-6):
     return loss, gain, info
 
 
+def charge_mode_spin_sites(fits, norb):
+    """Site indices of spin 0 and spin 1 in the charge-mode model (impurity P = 2 o + s first, then the bath sites of
+    the fits in order). Returns ([sites of spin 0], [sites of spin 1]), impurity sites first in each list."""
+    sites = [[spin_orbital(o, s) for o in range(norb)] for s in (0, 1)]
+    k = 2 * norb
+    for f in fits:
+        sites[f["spin"]].extend(range(k, k + f["e"].size))
+        k += f["e"].size
+    return sites
+
+
+def collinear_ground_state_dissipators(E_ref, sites, n_imp_per_spin, gamma, mix=1.0e-6):
+    """ground_state_dissipators applied to each spin block of a collinear (spin-diagonal) charge-mode model.
+
+    ``sites`` = the two site lists of charge_mode_spin_sites (impurity sites first). Gain and loss are exactly
+    spin-diagonal even when up and down levels are degenerate. Returns (loss, gain, info) with info summed / minimized
+    over the spins and the per-spin entries in info["spins"].
+    """
+    E_ref = np.asarray(E_ref, dtype=complex)
+    n = E_ref.shape[0]
+    loss = np.zeros((n, n), dtype=complex)
+    gain = np.zeros((n, n), dtype=complex)
+    per = []
+    for idx in sites:
+        ix = np.ix_(idx, idx)
+        l_s, g_s, i_s = ground_state_dissipators(E_ref[ix], n_imp_per_spin, gamma, mix)
+        loss[ix], gain[ix] = l_s, g_s
+        per.append(i_s)
+    info = {"n_occupied_states": sum(i["n_occupied_states"] for i in per), "n_states": int(n),
+            "gain_rank": sum(i["gain_rank"] for i in per), "loss_rank": sum(i["loss_rank"] for i in per),
+            "min_relative_damping": min(i["min_relative_damping"] for i in per),
+            "homo": max(i["homo"] for i in per), "lumo": min(i["lumo"] for i in per), "spins": per}
+    return loss, gain, info
+
+
+def spin_mode_splitting(E_ref, loss, gain, sites):
+    """Smallest |lambda_up - lambda_down| over the eigenvalues of A_s = -i E_s - loss_s - gain_s of the two spin blocks
+    (the normal-mode frequencies C3L builds its reference from), relative to max(||E||_2, 1). C3L's charge mode fails
+    when an up and a down mode are degenerate (their eigenvectors mix): this is the margin of a collinear reference."""
+    lam = []
+    for idx in sites:
+        ix = np.ix_(idx, idx)
+        lam.append(np.linalg.eigvals(-1j * E_ref[ix] - loss[ix] - gain[ix]))
+    d = np.abs(lam[0][:, None] - lam[1][None, :])
+    return float(d.min() / max(float(np.linalg.norm(E_ref, 2)), 1.0))
+
+
 def _imp_hf_shift(idx, coef, D_imp, norb, spin_mode):
     """HF potential on the impurity sites of the model for the impurity density matrix D_imp (site basis)."""
     if spin_mode == "spin":
@@ -590,7 +655,13 @@ def hf_ground_state(E, norb, spin_mode, idx, coef, *, occ_guess=None, damping=0.
             Eh[:n_imp, :n_imp] += _imp_hf_shift(idx, coef, D, norb, spin_mode)
         lam, U = np.linalg.eigh(0.5 * (Eh + Eh.conj().T))
         Uo = U[:n_imp, lam < 0.0]
-        return Eh, Uo @ Uo.conj().T, lam
+        D = Uo @ Uo.conj().T
+        if spin_mode == "charge":
+            # the adapter's models and interactions conserve S_z: drop the roundoff of eigh between degenerate up /
+            # down levels so that the HF matrix (and the dissipators built from it) stay exactly spin diagonal
+            D[0::2, 1::2] = 0.0
+            D[1::2, 0::2] = 0.0
+        return Eh, D, lam
 
     if not len(coef):
         Eh, D, lam = aufbau(np.zeros((n_imp, n_imp), dtype=complex))
@@ -615,12 +686,35 @@ def hf_ground_state(E, norb, spin_mode, idx, coef, *, occ_guess=None, damping=0.
             D = (1.0 - alpha) * D + alpha * Dn
     raise RuntimeError(f"c3l: the T = 0 Hartree-Fock of the discrete bath model has no self-consistent aufbau solution "
                        f"(smallest density change {best[0]:.2e} at mixing {best[1]}); an impurity-like level sits at "
-                       f"the Fermi level. Use bath_occupation = \"mode\".")
+                       f"the Fermi level (in a restricted HF typically a local moment: use hf_reference = \"auto\" or "
+                       f"\"unrestricted\").")
 
 
 #: Parameters the C3L runner needs (copied into the problem file).
 RUNNER_KEYS = ("platform", "rank", "hf_damping", "hf_max_iter", "hf_tol", "newton_tol", "newton_max", "gmres_restart",
                "gmres_cycles", "homotopy", "krylov_max", "arnoldi_tol", "arnoldi_accept")
+
+
+def _polarized_guess(occ_guess, norb, moment):
+    """Occupations (order P = 2 o + s) of the unrestricted HF seed: the spin average of occ_guess (0.5 without one)
+    split by +- moment / 2 per orbital (moment = n_up - n_down; a number or norb numbers), clipped to [0, 1]."""
+    base = np.full(norb, 0.5) if occ_guess is None else 0.5 * (occ_guess[0::2] + occ_guess[1::2])
+    m = np.broadcast_to(np.asarray(moment, dtype=float), (norb,))
+    out = np.empty(2 * norb)
+    out[0::2] = np.clip(base + 0.5 * m, 0.0, 1.0)
+    out[1::2] = np.clip(base - 0.5 * m, 0.0, 1.0)
+    return out
+
+
+def _replicate_spin0_fits(fits, blocks):
+    """Spin-1 copies of spin-0 block fits (same modes on the spin-1 block with the same orbitals)."""
+    out = list(fits)
+    for f in fits:
+        ib = next(i for i, (s, orbs) in enumerate(blocks) if s == 1 and tuple(orbs) == tuple(f["orbitals"]))
+        g = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in f.items()}
+        g.update(spin=1, block=ib, replica_of_block=f["block"])
+        out.append(g)
+    return out
 
 
 def build_problem(*, beta, wn, h0, delta, blocks, terms, h_self, params, e_max, occ_guess=None, log=print):
@@ -630,32 +724,45 @@ def build_problem(*, beta, wn, h0, delta, blocks, terms, h_self, params, e_max, 
     h_self  : (2, norb, norb) one-body part of the interaction (non-normal-ordered retarded part), added to E
     occ_guess: (2 norb,) occupations in the order P = 2 o + s for the HF start, or None
     Returns the problem dict consumed by c3l_runner.run_c3l and postprocess.
+
+    bath_occupation = "ground_state": the HF reference of the hermitian impurity + discrete-bath model fixes the bath
+    dissipators. hf_reference "restricted" solves spin 0 only (spin mode, spin-symmetric input); "unrestricted" solves
+    all spin-orbitals (charge mode) from a spin-polarized seed (uhf_moment), with the spin-0 bath copied to spin 1 if
+    the input is spin symmetric; "auto" tries the restricted HF first and falls back to the unrestricted one when the
+    restricted aufbau has no solution (a level pinned at the Fermi level: a local moment).
     """
     h0 = np.asarray(h0, dtype=complex)
     delta = np.asarray(delta, dtype=complex)
+    h_self = np.asarray(h_self, dtype=complex)
     wn = np.asarray(wn, dtype=float)
     norb = h0.shape[-1]
     sym, dspin = is_spin_symmetric(h0, delta, float(params["spin_tol"]))
     sym = sym and float(np.abs(h_self[0] - h_self[1]).max()) <= float(params["spin_tol"])
+    ground = params["bath_occupation"] == "ground_state"
+    href = params.get("hf_reference", "auto") if ground else "restricted"
     spin_mode = params["spin_mode"]
+    if spin_mode == "spin" and href == "unrestricted":
+        raise ValueError("c3l.hf_reference = \"unrestricted\" needs spin_mode = \"auto\" or \"charge\" (an "
+                         "unrestricted reference is solved in charge mode).")
     if spin_mode == "auto":
-        spin_mode = "spin" if sym else "charge"
+        spin_mode = "spin" if (sym and href != "unrestricted") else "charge"
     elif spin_mode == "spin" and not sym:
         raise ValueError(f"c3l.spin_mode = \"spin\" needs spin-symmetric h0 and Delta (max difference {dspin:.3e} Ha "
                          f"> spin_tol = {params['spin_tol']}); use \"charge\" or \"auto\".")
-    elif spin_mode == "charge" and dspin == 0.0:
+    elif spin_mode == "charge" and dspin == 0.0 and href != "unrestricted":
         # C3L builds the reference normal modes of all spin-orbitals at once; exactly degenerate up/down modes mix
-        # and its tilde map fails ("tilde action is not monomial in the accepted normal modes").
+        # and its tilde map fails ("tilde action is not monomial in the accepted normal modes"). A spin-polarized
+        # reference lifts the degeneracy (hf_reference = "unrestricted").
         raise ValueError("c3l.spin_mode = \"charge\" does not work for a spin-degenerate problem in C3L (degenerate "
-                         "normal modes); use \"spin\" or \"auto\".")
-    if spin_mode == "spin":
-        # spin mode solves spin 0 only: symmetrize what differs below spin_tol instead of dropping spin 1
+                         "normal modes); use \"spin\" or \"auto\", or hf_reference = \"unrestricted\".")
+    # a spin-symmetric problem solved in spin mode or with an unrestricted reference: one bath for both spins
+    one_bath = sym and (spin_mode == "spin" or ground)
+    if one_bath:
+        # symmetrize what differs below spin_tol instead of dropping spin 1
         h0 = np.repeat(h0.mean(0, keepdims=True), 2, axis=0)
         delta = np.repeat(delta.mean(1, keepdims=True), 2, axis=1)
-        h_self = np.repeat(np.asarray(h_self).mean(0, keepdims=True), 2, axis=0)
-    log(f"C3L: {norb} impurity orbitals, spin mode \"{spin_mode}\" (max |up - down| of h0, Delta = {dspin:.2e} Ha)")
-    ground = params["bath_occupation"] == "ground_state"
-    fits = fit_bath(wn, delta, blocks, spin_list=(0,) if spin_mode == "spin" else (0, 1),
+        h_self = np.repeat(h_self.mean(0, keepdims=True), 2, axis=0)
+    fits = fit_bath(wn, delta, blocks, spin_list=(0,) if one_bath else (0, 1),
                     gamma_min=float(params["bath_gamma_min"]), e_max=float(e_max),
                     modes_per_branch=params["bath_modes_per_branch"],
                     max_modes_per_branch=params["bath_max_modes_per_branch"], fit_tol=params["bath_fit_tol"],
@@ -669,45 +776,136 @@ def build_problem(*, beta, wn, h0, delta, blocks, terms, h_self, params, e_max, 
             f"{f['err_rel_w0']:.2e}; max |Delta| {f['delta_max']:.3e})"
             + ("" if ground else f", smallest damping {f['gamma_min_fit']:.3e} Ha")
             + (", complex couplings" if f["complex"] else ""))
-    E, loss, gain = assemble_model(h0, h_self, fits, norb, spin_mode)
     idx, coef = terms
+    idx = np.asarray(idx, dtype=np.int64).reshape(-1, 4)
+    coef = np.asarray(coef, dtype=complex)
     if occ_guess is not None:
         occ_guess = np.clip(np.real(np.asarray(occ_guess, dtype=float)).ravel(), 0.0, 1.0)
         if occ_guess.size != 2 * norb:
             raise ValueError(f"c3l: occupation guess needs {2 * norb} entries (got {occ_guess.size}).")
+    hf_kw = dict(damping=float(params["hf_damping"]), max_iter=int(params["hf_max_iter"]), tol=float(params["hf_tol"]))
+    gamma = float(params["bath_gamma"])
     reference = None
-    if ground:
+    dm_guess = None
+    if not ground:
+        log(f"C3L: {norb} impurity orbitals, spin mode \"{spin_mode}\" (max |up - down| of h0, Delta = {dspin:.2e} Ha)")
+        E, loss, gain = assemble_model(h0, h_self, fits, norb, spin_mode)
+    else:
         # Discrete bath: gain / loss built from the eigenvectors of the HF one-body matrix, so that the HF ground state
-        # of the hermitian model is the mean-field steady state (exact at U = 0); C3L's HF starts from its occupations.
+        # of the hermitian model is the mean-field steady state (exact at U = 0); C3L's HF starts from its density.
+        hf_kind = "restricted" if spin_mode == "spin" else "unrestricted"
+        fallback = None
+        if spin_mode == "spin":
+            E = assemble_model(h0, h_self, fits, norb, "spin")[0]
+            try:
+                E_hf, D_hf, hf_info = hf_ground_state(E, norb, "spin", idx, coef, occ_guess=occ_guess, **hf_kw)
+            except RuntimeError as exc:
+                if href != "auto":
+                    raise
+                fallback = str(exc)
+                log(f"C3L: {exc} -> hf_reference \"auto\": unrestricted (spin-polarized) reference in charge mode")
+                spin_mode, hf_kind = "charge", "unrestricted"
+        if spin_mode == "charge":
+            if one_bath:
+                fits = _replicate_spin0_fits(fits, blocks)
+            E = assemble_model(h0, h_self, fits, norb, "charge")[0]
+            seeds = []
+            if not sym:     # a spin-polarized input: start from its own occupations (or the noninteracting ones)
+                seeds.append(("guess", occ_guess) if occ_guess is not None else ("noninteracting", None))
+            seeds.append(("polarized", _polarized_guess(occ_guess, norb, params.get("uhf_moment", 1.0))))
+            errors = []
+            for label, seed in seeds:
+                try:
+                    E_hf, D_hf, hf_info = hf_ground_state(E, norb, "charge", idx, coef, occ_guess=seed, **hf_kw)
+                    hf_info = dict(hf_info, seed=label, seed_occupations=None if seed is None else list(seed))
+                    break
+                except RuntimeError as exc:
+                    errors.append(f"{label} seed: {exc}")
+            else:
+                raise RuntimeError("c3l: no unrestricted discrete-bath HF solution: " + "; ".join(errors))
+            occ_hf = np.real(np.diag(D_hf))
+            moment = float(np.abs(occ_hf[0::2] - occ_hf[1::2]).max())
+            min_moment = float(params.get("uhf_min_moment", 0.5))
+            if sym and fallback is not None and moment < min_moment:
+                # The restricted aufbau failed but the UHF moment is weak: not a local moment but a level at the
+                # Fermi level of a metallic discrete bath (e.g. the particle-hole symmetric zero mode of 1 + 2 m
+                # states per spin), with a tiny HF gap on which CCSD does not converge. Use "mode" for this solve.
+                msg = (f"restricted discrete-bath HF has no aufbau solution and the unrestricted moment {moment:.3f} "
+                       f"< uhf_min_moment = {min_moment} (no local moment: a level at the Fermi level of the discrete "
+                       f"bath)")
+                log(f"C3L: {msg} -> bath_occupation \"mode\" for this solve")
+                prob = build_problem(beta=beta, wn=wn, h0=h0, delta=delta, blocks=blocks, terms=terms, h_self=h_self,
+                                     params=dict(params, bath_occupation="mode", hf_reference="auto"), e_max=e_max,
+                                     occ_guess=occ_guess, log=log)
+                prob["bath_fallback"] = msg
+                return prob
+            if sym and fallback is None and 1e-6 <= moment < min_moment:
+                log(f"C3L warning: weak unrestricted moment {moment:.3f} < uhf_min_moment = {min_moment}: the "
+                    f"reference may be a Fermi-level degeneracy of the discrete bath rather than a local moment")
+            if sym and moment < 1e-6:
+                # the unrestricted HF collapsed onto a spin-symmetric solution: that one is restricted, and C3L's
+                # charge mode cannot handle the exactly degenerate up / down modes
+                if fallback is not None:
+                    raise RuntimeError(f"c3l: the restricted discrete-bath HF has no aufbau solution ({fallback}) and "
+                                       f"the unrestricted one converged to a spin-symmetric state (moment "
+                                       f"{moment:.1e}); try another uhf_moment or bath_occupation = \"mode\".")
+                log(f"C3L: the unrestricted HF has no moment ({moment:.1e}): restricted reference (spin mode)")
+                return build_problem(beta=beta, wn=wn, h0=h0, delta=delta, blocks=blocks, terms=terms, h_self=h_self,
+                                     params=dict(params, hf_reference="restricted"), e_max=e_max,
+                                     occ_guess=occ_guess, log=log)
         n_imp = norb if spin_mode == "spin" else 2 * norb
-        E_hf, D_hf, hf_info = hf_ground_state(E, norb, spin_mode, np.asarray(idx).reshape(-1, 4), np.asarray(coef),
-                                              occ_guess=occ_guess, damping=float(params["hf_damping"]),
-                                              max_iter=int(params["hf_max_iter"]), tol=float(params["hf_tol"]))
-        loss, gain, d_info = ground_state_dissipators(E_hf, n_imp, float(params["bath_gamma"]))
-        occ_hf = np.real(np.diag(D_hf))
-        occ_guess = np.repeat(occ_hf, 2) if spin_mode == "spin" else occ_hf
-        reference = dict(hf_info, **d_info, occupations=occ_guess.tolist(), gamma=float(params["bath_gamma"]))
-        log(f"C3L bath occupation \"ground_state\": discrete-bath HF ({hf_info['iterations']} iterations) occupations "
-            f"{np.round(occ_guess, 5).tolist()}, {d_info['n_occupied_states']} of {d_info['n_states']} states occupied "
-            f"(HOMO {d_info['homo']:+.4f}, LUMO {d_info['lumo']:+.4f} Ha), gain / loss rank {d_info['gain_rank']} / "
-            f"{d_info['loss_rank']}, smallest relative damping {d_info['min_relative_damping']:.2e}")
+        if spin_mode == "spin":
+            loss, gain, d_info = ground_state_dissipators(E_hf, n_imp, gamma)
+            occ_hf = np.real(np.diag(D_hf))
+            occ_guess = np.repeat(occ_hf, 2)
+            dm_guess = spin_blocks_to_so(np.stack([D_hf, D_hf]))
+        else:
+            sites = charge_mode_spin_sites(fits, norb)
+            loss, gain, d_info = collinear_ground_state_dissipators(E_hf, sites, norb, gamma)
+            occ_guess = np.real(np.diag(D_hf))
+            dm_guess = D_hf
+            d_info["spin_mode_splitting"] = spin_mode_splitting(E_hf, loss, gain, sites)
+        moment = float(np.abs(occ_guess[0::2] - occ_guess[1::2]).max())
+        reference = dict(hf_info, **d_info, kind=hf_kind, occupations=occ_guess.tolist(), moment=moment, gamma=gamma,
+                         restricted_failure=fallback)
+        log(f"C3L: {norb} impurity orbitals, spin mode \"{spin_mode}\" (max |up - down| of h0, Delta = {dspin:.2e} Ha)")
+        log(f"C3L bath occupation \"ground_state\": {hf_kind} discrete-bath HF ({hf_info['iterations']} iterations) "
+            f"occupations {np.round(occ_guess, 5).tolist()}"
+            + (f" (moment {moment:.4f}, normal-mode spin splitting {d_info['spin_mode_splitting']:.2e})"
+               if spin_mode == "charge" else "")
+            + f", {d_info['n_occupied_states']} of {d_info['n_states']} states occupied (HOMO {d_info['homo']:+.4f}, "
+              f"LUMO {d_info['lumo']:+.4f} Ha), gain / loss rank {d_info['gain_rank']} / {d_info['loss_rank']}, "
+              f"smallest relative damping {d_info['min_relative_damping']:.2e}")
+        if spin_mode == "charge" and d_info["spin_mode_splitting"] < 1e-8:
+            # tested down to ~7e-6 (a pole with 1e-4 of the hybridization weight); below that C3L's normal-mode
+            # eigenvectors of up and down may mix ("tilde action is not monomial")
+            log(f"C3L warning: up / down normal modes of the reference are nearly degenerate (relative splitting "
+                f"{d_info['spin_mode_splitting']:.1e}); C3L's charge mode may fail to separate them")
         if d_info["min_relative_damping"] < 1e-8:
             raise ValueError("c3l: bath_occupation = \"ground_state\" leaves an undamped eigenvector (too few bath "
                              "modes on one side of the Fermi level); increase bath_modes_per_branch.")
+    spin_average = params.get("spin_average", "auto")
+    if spin_average == "auto":
+        spin_average = bool(sym and reference is not None and reference["kind"] == "unrestricted")
+    elif spin_average and not sym:
+        log(f"C3L: spin_average = true on a spin-polarized input (max |up - down| {dspin:.2e} Ha)")
     prob = {
         "beta": float(beta), "wn": wn, "n_indices": matsubara_indices(wn, beta), "norb": int(norb),
-        "spin_mode": spin_mode, "h0": h0, "h_self": np.asarray(h_self, dtype=complex), "delta": delta,
+        "spin_mode": spin_mode, "h0": h0, "h_self": h_self, "delta": delta,
         "E": E, "gamma_loss": loss, "gamma_gain": gain,
-        "terms_idx": np.asarray(idx, dtype=np.int64).reshape(-1, 4), "terms_coef": np.asarray(coef, dtype=complex),
+        "terms_idx": idx, "terms_coef": coef,
         "occ_guess": occ_guess if occ_guess is not None else np.full(2 * norb, -1.0),
         "low_freq": float(params["bath_low_freq"]),
-        "bath_occupation": params["bath_occupation"], "bath_reference": reference,
+        "bath_occupation": params["bath_occupation"], "bath_reference": reference, "bath_fallback": None,
+        "spin_average": bool(spin_average),
         "runner": {k: params[k] for k in RUNNER_KEYS},
         "bath": [{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in f.items()
                   if k not in ("e", "gamma", "v", "branch")} for f in fits],
         "bath_modes": [{"e": f["e"].tolist(), "gamma": f["gamma"].tolist(), "branch": f["branch"].tolist(),
                         "v_re": np.real(f["v"]).tolist(), "v_im": np.imag(f["v"]).tolist()} for f in fits],
     }
+    if dm_guess is not None:
+        prob["dm_guess"] = np.asarray(dm_guess, dtype=complex)
     return prob
 
 
@@ -759,12 +957,47 @@ def tail_constant(wn, X, npts=3):
     return sol[0].reshape(X.shape[1:])
 
 
+def spin_average(res):
+    """In place: paramagnetic projection of postprocess results (spin axis -3 / first axis of the (2, ...) arrays).
+
+    The physical answer of a spin-symmetric problem whose reference breaks the spin symmetry (a local-moment doublet
+    represented by one of its members) is the average of the two members, i.e. of G_up and G_down:
+    G_PM = (G_up + G_down) / 2, Sigma_PM = G0^-1 - G_PM^-1 with G0^-1 = i w - h0 - Delta (spin averaged), so that G_PM
+    obeys Dyson's equation; Sigma_infty, occupations and the density matrix are averaged (Sigma_infty is linear in the
+    density matrix, so it stays the HF potential of the averaged density matrix). Averaging Sigma instead of G would
+    keep a meaningless static spin splitting. Returns the moment max |n_up - n_down| before averaging.
+    """
+    norb = res["G"].shape[-1]
+    occ = np.asarray(res["occupations"])
+    moment = float(np.abs(occ[0] - occ[1]).max())
+    G_avg = 0.5 * (res["G"][:, 0] + res["G"][:, 1])
+    g0inv = 0.5 * (np.linalg.inv(res["G0"][:, 0]) + np.linalg.inv(res["G0"][:, 1]))
+    sig_inf = 0.5 * (res["Sigma_infty"][0] + res["Sigma_infty"][1])
+    sig_tot = g0inv - np.linalg.inv(G_avg)
+    two = lambda X: np.repeat(np.asarray(X)[:, None], 2, axis=1)
+    res["G"] = two(G_avg)
+    res["G0"] = two(np.linalg.inv(g0inv))
+    res["G_pm"] = two(0.5 * (res["G_pm"][:, 0] + res["G_pm"][:, 1]))
+    res["Sigma_dyn"] = two(sig_tot - sig_inf[None])
+    for key in ("Sigma_infty", "Sigma_infty_hf", "Sigma_infty_tail"):
+        avg = 0.5 * (res[key][0] + res[key][1])
+        res[key] = np.stack([avg, avg])
+    res["occupations"] = np.repeat(0.5 * (occ[0] + occ[1])[None], 2, axis=0)
+    dm = np.asarray(res["density_matrix"])
+    blocks = so_to_spin_blocks(dm, norb)
+    avg = 0.5 * (blocks[0] + blocks[1])
+    res["density_matrix"] = spin_blocks_to_so(np.stack([avg, avg]))
+    return moment
+
+
 def postprocess(prob, raw, sigma_infty="hf"):
     """Impurity results in the CoQui layout from the raw C3L output.
 
     raw: green / self_energy / noninteracting / hybridization (nw, ns, ns) on the impurity sites (spin mode: the norb
     orbitals of spin 0; charge mode: the 2 norb spin-orbitals P = 2 o + s), cov_imp (2 norb, 2 norb) = <a^dag_q a_p>.
     C3L's self-energy excludes the one-body self term h_self (it sits in E); it is added here.
+    prob["spin_average"]: return the paramagnetic projection (spin_average); the consistency diagnostics refer to the
+    polarized solution, occupations_up / _down to the averaged one (the polarized ones and the moment are reported).
     """
     norb = int(prob["norb"])
     wn = np.asarray(prob["wn"])
@@ -811,8 +1044,15 @@ def postprocess(prob, raw, sigma_infty="hf"):
         "density": float(occ.sum().real),
         "cross_spin_sigma_max": cross,
     }
-    return {
+    res = {
         "G": G, "G0": G0, "G_pm": G_pm, "Sigma_dyn": sigma_tot - sig_inf[None], "Sigma_infty": sig_inf,
         "Sigma_infty_hf": sig_hf, "Sigma_infty_tail": sig_tail, "occupations": occ_sb, "density_matrix": cov,
         "diagnostics": diag,
     }
+    if prob.get("spin_average", False):
+        diag["spin_average_moment"] = spin_average(res)
+        diag["occupations_up_polarized"], diag["occupations_down_polarized"] = occ_sb[0].tolist(), occ_sb[1].tolist()
+        diag["occupations_up"] = res["occupations"][0].tolist()
+        diag["occupations_down"] = res["occupations"][1].tolist()
+        diag["g_spin_split_max"] = float(np.abs(G[:, 0] - G[:, 1]).max())
+    return res

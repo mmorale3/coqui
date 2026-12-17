@@ -269,15 +269,20 @@ def _solve_on_root(delta_iw, h0, u_weiss_iw, h_int, c3l_inputs, params, gf_struc
         np.savez(amp_path, amplitudes=raw["amplitudes"])
     res = core.postprocess(prob, raw, sigma_infty=params["sigma_infty"])
     diag = dict(res["diagnostics"], tag=tag, bath=prob["bath"], bath_occupation=prob["bath_occupation"],
-                bath_reference=prob["bath_reference"], c3l=rec, bath_fit_seconds=fit_seconds,
-                spin_mode=prob["spin_mode"], interaction=params["interaction"], static_u=params["static_u"])
+                bath_reference=prob["bath_reference"], bath_fallback=prob.get("bath_fallback"), c3l=rec,
+                bath_fit_seconds=fit_seconds,
+                spin_mode=prob["spin_mode"], spin_average=prob["spin_average"], interaction=params["interaction"],
+                static_u=params["static_u"])
     with open(os.path.join(workdir, f"{tag}.diagnostics.json"), "w") as f:
         json.dump(diag, f, indent=1, default=core._json_default)
     d = res["diagnostics"]
     _log(f"C3L {tag}: occupations up {np.round(d['occupations_up'], 5).tolist()} down "
          f"{np.round(d['occupations_down'], 5).tolist()}, |Sigma_inf(hf) - Sigma_inf(tail)| = "
          f"{d['sigma_infty_hf_minus_tail']:.2e} Ha, max |Delta_PM - Delta| = {d['delta_pm_err_max']:.2e} Ha "
-         f"(low w: {d['delta_pm_err_low_max']:.2e}), |G_PM - G| = {d['g_pm_minus_g_max']:.2e}")
+         f"(low w: {d['delta_pm_err_low_max']:.2e}), |G_PM - G| = {d['g_pm_minus_g_max']:.2e}"
+         + (f"; spin-averaged (moment {d['spin_average_moment']:.4f}, polarized occupations up "
+            f"{np.round(d['occupations_up_polarized'], 5).tolist()} down "
+            f"{np.round(d['occupations_down_polarized'], 5).tolist()})" if "spin_average_moment" in d else ""))
     return {"G": res["G"], "Sigma_dyn": res["Sigma_dyn"], "Sigma_infty": res["Sigma_infty"],
             "occupations": res["occupations"], "blocks": blocks, "norb": norb,
             "diagnostics": json.dumps(diag, default=core._json_default)}
