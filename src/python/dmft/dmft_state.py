@@ -213,6 +213,8 @@ class DMFTState(object):
 
         # TODO for "each" impurity, load the previous results if existing, otherwise initialize to empty
         self.iteration = dmft_io.update_impurity_results_from_chkpt(self.solver_results, solver_chkpt) + 1
+        for res in self.solver_results:
+            res.pop('atomic_seed', None)       # seed record of iteration 0 (init_imp_results = "atomic"): not re-saved
 
         # check dimensions of loaded impurity results
         nw_b_half = self.iaft.nw_b//2 if self.iaft.nw_b%2==0 else self.iaft.nw_b//2 + 1

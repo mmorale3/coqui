@@ -287,8 +287,13 @@ def init_weiss_fields_w(*, iaft, local_gf, init_imp_results="dc", density_only=F
     if missing:
         raise ValueError(f"Missing keys in local_gf: {missing}")
 
-    if init_imp_results not in {"dc", "zero"}:
-        raise ValueError(f"init_imp_results must be 'dc' or 'zero', got {init_imp_results}")
+    if init_imp_results not in {"dc", "zero", "atomic"}:
+        raise ValueError(f"init_imp_results must be 'dc', 'zero' or 'atomic', got {init_imp_results}")
+    if init_imp_results == "atomic":
+        # "atomic" (Hubbard-I seed, coqui.dmft.atomic_seed): the Weiss fields of the seed pass are those of "dc"; their
+        # h0 is the level of the atom, whose self-energy then replaces the first impurity solve (scf_driver,
+        # _atomic_seed_pass), so the fields of the first real solve come from the embedded seed.
+        init_imp_results = "dc"
 
     # bosonic first
     if init_imp_results == "dc":

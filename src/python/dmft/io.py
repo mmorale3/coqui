@@ -560,6 +560,7 @@ def _check_impurity_solver(solver_params, gw_edmft_params, screen_type):
     solver = str(solver_params.get('solver', 'ctseg')).lower()
     if solver not in IMPURITY_SOLVERS:
         raise ValueError(f"[gw_edmft.edmft.impurity] solver must be one of {IMPURITY_SOLVERS} (got {solver!r}).")
+    _check_init_imp_results(solver_params, gw_edmft_params)
     if 'solver' in solver_params:
         solver_params['solver'] = solver
     if solver == 'ebimp':
@@ -583,6 +584,54 @@ def _check_impurity_solver(solver_params, gw_edmft_params, screen_type):
                          "lattice_solver = \"lqsgw\" and lqsgw.u_mode = \"fixed\", or set c3l.allow_zero_pi = true "
                          f"if the bosonic Weiss field does not use Pi_imp (lattice_solver = "
                          f"{gw_edmft_params.get('lattice_solver')!r}, screen_type = {screen_type!r}).")
+
+
+INIT_IMP_RESULTS = ('dc', 'zero', 'atomic')
+
+
+def _check_init_imp_results(solver_params, gw_edmft_params):
+    """
+    ``init_imp_results`` of one impurity block: "dc" (default), "zero" or "atomic" (Hubbard-I seed for a
+    Mott-insulating start, coqui.dmft.atomic_seed; documented with ``init_imp_results`` in
+    :func:`coqui.dmft.scf_driver.run_gw_edmft`). Its options, table ``[gw_edmft.edmft.impurity.init_atomic]``:
+
+      - ``filling`` (int): target electron number of the atom; default = the occupancy of G_qp,loc (lattice_solver =
+        "lqsgw") or of G_loc, rounded to the nearest integer;
+      - ``interaction`` ("auto" (default) | "density_density" | "full"): form of U(0) in the atom; "auto" follows the
+        solver (c3l.interaction / ebimp.interaction, density-density for CT-SEG);
+      - ``degeneracy_tol`` (float, Hartree, default 1e-6): window of the reported ground multiplet.
+
+    Recommended Mott start (qpGW+EDMFT): init_imp_results = "atomic" with lqsgw.reference = "mott" and corr_only =
+    false; with reference = "qp" the frozen lattice (W, U, DC on G_qp) stays metallic and only Sigma_imp - Sigma_DC
+    carries the gap.
+    """
+    init = str(solver_params.get('init_imp_results', 'dc')).lower()
+    if init not in INIT_IMP_RESULTS:
+        raise ValueError(f"[gw_edmft.edmft.impurity] init_imp_results must be one of {INIT_IMP_RESULTS} (got {init!r}).")
+    if 'init_imp_results' in solver_params:
+        solver_params['init_imp_results'] = init
+    if init == 'atomic' and gw_edmft_params.get('outer_loop', 'option1') == 'option2':
+        raise ValueError("init_imp_results = \"atomic\" is not implemented for outer_loop = \"option2\".")
+    opts = solver_params.get('init_atomic')
+    if opts is None:
+        return
+    if init != 'atomic':
+        raise ValueError("[gw_edmft.edmft.impurity.init_atomic] needs init_imp_results = \"atomic\".")
+    if not isinstance(opts, dict):
+        raise ValueError("[gw_edmft.edmft.impurity.init_atomic] must be a table.")
+    unknown = set(opts) - {'filling', 'interaction', 'degeneracy_tol'}
+    if unknown:
+        raise ValueError(f"[gw_edmft.edmft.impurity.init_atomic]: unknown keys {sorted(unknown)}.")
+    if 'filling' in opts:
+        f = opts['filling']
+        if isinstance(f, bool) or not isinstance(f, (int, float)) or float(f) != int(f) or int(f) <= 0:
+            raise ValueError(f"init_atomic.filling must be a positive integer (got {f!r}).")
+        opts['filling'] = int(f)
+    if str(opts.get('interaction', 'auto')).lower() not in ('auto', 'density_density', 'full'):
+        raise ValueError(f"init_atomic.interaction must be \"auto\", \"density_density\" or \"full\" "
+                         f"(got {opts['interaction']!r}).")
+    if 'degeneracy_tol' in opts and not float(opts['degeneracy_tol']) > 0.0:
+        raise ValueError(f"init_atomic.degeneracy_tol must be positive (got {opts['degeneracy_tol']!r}).")
 
 
 # Need to be careful with non-ct-qmc solver
@@ -746,7 +795,8 @@ def _write_impurity_results(h5_grp, impurity_results):
         'gf_struct', 'mu_imp', 'convergence', 'causality', 'density',
         'G_iw_data', 'Sigma_iw_data',
         'Pi_iw_data', 'W_iw_data',
-        'Sigma_infty_dc', 'Sigma_iw_dc_data', 'Pi_iw_dc_data'
+        'Sigma_infty_dc', 'Sigma_iw_dc_data', 'Pi_iw_dc_data',
+        'atomic_seed'    # init_imp_results = "atomic": filling, mu_at, gap, degeneracy of the seed (iteration 0)
     ]
     for key in optional_keys:
         if key in impurity_results:
