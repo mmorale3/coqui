@@ -2413,14 +2413,38 @@ double solve_iterative(utils::mpi_context_t<comm_t> &context, iter_scf::iter_scf
                  "so the qp Hamiltonian of the previous iteration cannot be damped against.",
                  ref_grp_name, h5_prefix);
     iter_solver.metadata_log();
-    if (context.node_comm.root()) {
-      std::string filename = h5_prefix + ".mbpt.h5";
-      h5::file file(filename, 'r');
-      h5::group grp(file);
-      auto scf_grp = grp.open_group("scf");
-      conv = iter_solver.solve(sHeff_skij.local(), "Heff_skij", scf_grp, it);
+    if (iter_solver.iter_alg() == iter_scf::DIIS) {
+      // DIIS has no MPI support: its history lives on the global root only (it is initialized
+      // there in the branch above), so it is solved there and the result is broadcast to the other
+      // nodes. Solving on every node root would hit an uninitialized solver on the other nodes.
+      // A restart from a qp checkpoint (it > 1 with scf/iter{it-1}/Heff_skij present) never went
+      // through the branch above: start the history from the previous Heff, as a fresh run would.
+      if (context.comm.root()) {
+        std::string filename = h5_prefix + ".mbpt.h5";
+        h5::file file(filename, 'r');
+        h5::group grp(file);
+        if (not iter_solver.is_initialized()) {
+          nda::array<ComplexType, 4> H_prev(sHeff_skij.local().shape());
+          nda::h5_read(grp.open_group(ref_grp_name), "Heff_skij", H_prev);
+          app_log(1, "DIIS(QP): restart at iteration {}: the DIIS history starts from {}/Heff_skij.\n",
+                  it, ref_grp_name);
+          iter_solver.initialize(H_prev, sS_skij.local(), h5_prefix);
+        }
+        auto scf_grp = grp.open_group("scf");
+        conv = iter_solver.solve(sHeff_skij.local(), "Heff_skij", scf_grp, it);
+      }
+      context.comm.broadcast_n(&conv, 1, 0);
+      sHeff_skij.broadcast_to_nodes(0);
+    } else {
+      if (context.node_comm.root()) {
+        std::string filename = h5_prefix + ".mbpt.h5";
+        h5::file file(filename, 'r');
+        h5::group grp(file);
+        auto scf_grp = grp.open_group("scf");
+        conv = iter_solver.solve(sHeff_skij.local(), "Heff_skij", scf_grp, it);
+      }
+      context.node_comm.broadcast_n(&conv, 1, 0);
     }
-    context.node_comm.broadcast_n(&conv, 1, 0);
   }
   context.comm.barrier();
   return conv;
