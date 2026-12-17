@@ -131,7 +131,9 @@ def test_extract_h0_and_delta_with_real_downfold_gloc(downfold_inputs):
 
 
 def test_causal_projection_boson_with_real_downfold_coulomb(downfold_inputs):
-    pytest.importorskip("adapol")
+    adapol = pytest.importorskip("adapol")
+    if not hasattr(adapol, "approx_freq_aaa"):
+        pytest.skip("causal projection needs adapol >= 0.2")
 
     assert downfold_inputs["iaft"].basis == downfold_inputs["basis"]
 

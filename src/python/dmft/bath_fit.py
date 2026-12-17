@@ -24,16 +24,16 @@ Utility functions for bath fitting
 import triqs.utility.mpi as mpi
 import numpy as np
 from coqui import app_log
+from coqui.utils.pole_fit import fit_poles, bath_orbitals, eval_poles
 
 
 def bath_fitting(A_wsab, iw_mesh, statistics, Np=5,
                  *, name="", iw_mesh_out=None):
+    """
+    Causal (positive semidefinite) pole fit of A_wsab with Np poles per spin, evaluated on iw_mesh_out
+    (default: iw_mesh). See coqui.utils.pole_fit (adapol >= 0.2) for the fitted forms.
+    """
     app_log(2, f"Causal projection for {name} with nbath/orbital = {Np} and statistics = {statistics}")
-    try:
-        from adapol import hybfit as adapol_hybfit
-    except ImportError:
-        raise ImportError("bath fitting requires the adapol package (https://github.com/flatironinstitute/adapol). \n"
-                          "Please ensure that it is installed. ")
     statistics = 'fermion' if statistics == 'f' else statistics
     statistics = 'boson' if statistics == 'b' else statistics
     if statistics not in ("fermion", "boson"):
@@ -56,11 +56,12 @@ def bath_fitting(A_wsab, iw_mesh, statistics, Np=5,
     nspin, error = A_wsab.shape[1], -1
     A_out = np.zeros((iw_mesh_out.shape[0],) + A_wsab.shape[1:], dtype=A_wsab.dtype)
     for s in np.arange(nspin):
-        _, __, fit_error, func = adapol_hybfit(
-            A_wsab[:, s], iw_mesh, Np=Np, solver='sdp', verbose=False, statistics=statistics
-        )
-        A_out[:, s] = func(iw_mesh_out)
-        error = max(error, abs(fit_error))
+        poles, weights, _ = fit_poles(A_wsab[:, s], iw_mesh, Np, statistics, psd=True)
+        # bath-orbital truncation (eigenvalues <= 1e-7 dropped), as adapol 0.1 hybfit did
+        energies, _, weights_trunc = bath_orbitals(poles, weights)
+        A_out[:, s] = eval_poles(iw_mesh_out, energies, weights_trunc, statistics)
+        fit_error = np.max(np.abs(eval_poles(iw_mesh, energies, weights_trunc, statistics) - A_wsab[:, s]))
+        error = max(error, fit_error)
     app_log(2, f"Causal projection error =  {error}\n")
 
     if original_shape is not None:

@@ -24,7 +24,7 @@ import numpy as np
 
 def bath_fit(delta_wsab, iw_mesh, nbath : int, verbal:bool = True):
     """
-    Bath fitting using adapol package (https://github.com/flatironinstitute/adapol)
+    Bath fitting: causal pole fit with coqui.utils.pole_fit (adapol >= 0.2, https://github.com/flatironinstitute/adapol)
     :param delta_wsab: numpy.ndarray(dim=4)
         Hybridization function on the Matsubara axis (niw, nspin, nImpOrbs, nImpOrbs).
     :param iw_mesh: numpy.ndarray(dim=1)
@@ -33,7 +33,7 @@ def bath_fit(delta_wsab, iw_mesh, nbath : int, verbal:bool = True):
     :param nbath: int
         Number of bath orbital per impurity orbital.
     :param verbal: bool
-        verbal output for adapol or not
+        unused (kept for backward compatibility)
 
     :returns:
         - bath_energy: numpy.ndarray(dim=2)
@@ -43,7 +43,7 @@ def bath_fit(delta_wsab, iw_mesh, nbath : int, verbal:bool = True):
         - delta_fit: numpy.ndarray(dim=4)
           Fitted hybridization function (niw, nspin, nImpOrbs, nImpOrbs).
     """
-    from adapol import hybfit
+    from coqui.utils.pole_fit import fit_poles, bath_orbitals, eval_poles
     if nbath % 2 != 1:
         raise ValueError("nbath must be an odd number due to the constraint from \"adapol\".")
 
@@ -56,9 +56,15 @@ def bath_fit(delta_wsab, iw_mesh, nbath : int, verbal:bool = True):
     bath_hyb = np.zeros((ns, nImpOrbs*nbath, nImpOrbs), dtype=complex)
     delta_fit = np.zeros(delta_wsab.shape, dtype=complex)
     for s in range(ns):
-        bath_energy[s], bath_hyb[s], final_error, func = hybfit(delta_wsab[:, s], iw_mesh, Np=nbath,
-                                                                solver='sdp', verbose=verbal)
-        delta_fit_spin = func(iw_mesh)
+        poles, weights, _ = fit_poles(delta_wsab[:, s], iw_mesh, nbath, "fermion", psd=True)
+        energies, hyb, weights_trunc = bath_orbitals(poles, weights)
+        if energies.size != nImpOrbs*nbath:
+            raise RuntimeError(f"bath_fit: spin {s}: the causal fit gave {energies.size} bath orbitals "
+                               f"(rank > 1e-7 of {poles.size} pole weights), not nbath*nImpOrbs = "
+                               f"{nImpOrbs*nbath}. Try another nbath.")
+        bath_energy[s], bath_hyb[s] = energies, hyb
+        delta_fit_spin = eval_poles(iw_mesh, energies, weights_trunc, "fermion")
+        final_error = np.max(np.abs(delta_fit_spin - delta_wsab[:, s]))
         delta_fit[:, s] = delta_fit_spin
         print("Bath fitting error at spin {}: {}".format(s, final_error))
 

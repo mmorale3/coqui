@@ -425,7 +425,7 @@ def aaa_adapol_on_mesh(g_iw, iaft, stats, w_mesh_out, *, Nfit=40, solver="lstsq"
     Perform rational approximation to fit a Green's function using the AAA-based adapol 
     algorithm and evaluate the fitted rational function on an arbitrary output mesh.
 
-    Requires the ``adapol`` package (https://github.com/flatironinstitute/adapol).
+    Requires the ``adapol`` package, version >= 0.2 (https://github.com/flatironinstitute/adapol).
 
     Parameters
     ----------
@@ -457,19 +457,15 @@ def aaa_adapol_on_mesh(g_iw, iaft, stats, w_mesh_out, *, Nfit=40, solver="lstsq"
         Output frequency mesh as passed in, shape ``(Nout,)``.
     """
     # TODO when g_iw.ndim > 3, we assume (niw, ..., norb, norb) and perform matrix fitting for each "..." index independently.
-    try:
-        from adapol import anacont as adapol_anacont
-    except ImportError:
-        raise ImportError("aaa_adapol requires the adapol package (https://github.com/flatironinstitute/adapol). \n"
-                          "Ensure that it is installed. ")
+    from coqui.utils.pole_fit import fit_poles, eval_poles
 
     if not isinstance(iaft, IAFT):
         raise ValueError("iaft must be an instance of IAFT.")
 
     if stats in ['fermion', 'f']:
-        statistic = "Fermion"
+        statistic = "fermion"
     elif stats in ['boson', 'b']:
-        statistic = "Boson"
+        statistic = "boson"
     else:
         raise ValueError("Invalid statistic. Use 'fermion' or 'boson'.")
 
@@ -485,11 +481,14 @@ def aaa_adapol_on_mesh(g_iw, iaft, stats, w_mesh_out, *, Nfit=40, solver="lstsq"
     w_mesh_out = np.asarray(w_mesh_out, dtype=np.complex128)
     Nout = len(w_mesh_out)
 
+    def _fit(g):
+        # AAA poles (adapol >= 0.2) refined by L-BFGS, Hermitian weights made positive semidefinite
+        # when the least-squares ones have an eigenvalue below -1e-6 (as adapol 0.1 anacont did)
+        poles, weights, _ = fit_poles(g, iw_mesh, Nfit, statistic, psd=True, psd_atol=1e-6)
+        return eval_poles(w_mesh_out, poles, weights, statistic)
+
     def _fit_scalar(g_scalar):
-        gw_func, _, _, _ = adapol_anacont(
-            g_scalar[:, None, None], iw_mesh, Np=Nfit, statistics=statistic
-        )
-        return gw_func(w_mesh_out)[:, 0, 0]
+        return _fit(g_scalar[:, None, None])[:, 0, 0]
 
     if g_iw.ndim == 1:
         g_out = _fit_scalar(g_iw)
@@ -498,8 +497,7 @@ def aaa_adapol_on_mesh(g_iw, iaft, stats, w_mesh_out, *, Nfit=40, solver="lstsq"
         for i in range(g_iw.shape[1]):
             g_out[:, i] = _fit_scalar(g_iw[:, i])
     else:
-        gw_func, _, _, _ = adapol_anacont(g_iw, iw_mesh, Np=Nfit, statistics=statistic)
-        g_out = gw_func(w_mesh_out)
+        g_out = _fit(g_iw)
 
     return g_out.reshape((Nout,) + target_shape)
 
@@ -509,7 +507,7 @@ def aaa_adapol(g_iw, iaft, stats, wmin, wmax, Nw, *, Nfit=40, solver="lstsq", et
     Perform analytic continuation using the AAA-based adapol algorithm to evaluate 
     correlation functions on real-frequency axis.
 
-    Requires the ``adapol`` package (https://github.com/flatironinstitute/adapol).
+    Requires the ``adapol`` package, version >= 0.2 (https://github.com/flatironinstitute/adapol).
 
     Parameters
     ----------
@@ -559,7 +557,7 @@ def aaa_adapol_imag(g_iw, iaft, stats, *, Nfit=40, solver="lstsq", ph_sym=False,
     Perform rational approximation to fit a Green's function using the AAA-based adapol
     algorithm and evaluate the fitted rational function on the imaginary frequency axis.
 
-    Requires the ``adapol`` package (https://github.com/flatironinstitute/adapol).
+    Requires the ``adapol`` package, version >= 0.2 (https://github.com/flatironinstitute/adapol).
 
     Parameters
     ----------
