@@ -229,6 +229,9 @@ def run_gw_edmft(h_int, embedding, inner_loop_alg=1, *, proj_info=None, params: 
                          factor (:func:`coqui.dmft.retardation.casula_werner_zb`). The
                          double-counting terms and the checkpointed solver inputs are
                          always built from the *unmodified* ``Vloc`` / ``u_weiss_iw``.
+                         With ``static_u_source = "u0"`` the solver's levels also get the polaron
+                         shift ``D0_aa(0)/2`` of the dropped retarded part (added back to the
+                         returned ``Sigma_infty``); ``static_level_shift = false`` turns it off.
                      - ``static_u_source`` (``"u0"``, ``"u_inf"``; default ``"u0"``):
                          which column of ``U(iν)`` becomes the static interaction in
                          ``retardation="static_u_zb"``. ``"u0"`` is the screened
@@ -1500,6 +1503,9 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
                     static_u_source=solver_params.get('static_u_source', 'u0'),
                     name=f"impurity {imp_index}"
                 )
+            # static U(0): the solver's levels carry the polaron shift D0_aa(0)/2, added back to Sigma_infty below
+            h0_solver, level_shift = _static_level_shift(Input['h0'], Input['u_weiss_iw'], solver_params,
+                                                         f"impurity {imp_index}")
 
             Ub, Ubp, Jb_spin, Jb_pair = coqui_dmft.hubbard_kanamori_coulomb(Input['Vloc'])
             U, Up, J_spin, J_pair = coqui_dmft.hubbard_kanamori_coulomb(Input['Vloc']+Input['u_weiss_iw'][0])
@@ -1560,7 +1566,8 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
                 # init_imp_results = "atomic": the Hubbard-I atom on h0 replaces the solver (coqui.dmft.atomic_seed)
                 Res.update(_atomic_seed_results(coqui_mpi, dmft_state, Input, Res, solver_params, Vloc_solver,
                                                 u_weiss_iw_solver, Gqp_loc_C[imp_index] if Gqp_loc_C is not None
-                                                else None, imp_index))
+                                                else None, imp_index, h0=h0_solver))
+                _add_static_level_shift(Res, level_shift)
                 if coqui_mpi.root():
                     A_w0 = float(np.mean((dmft_state.iaft.beta / np.pi)
                                          * np.diag(g_beta_half[0] + g_beta_half[1]).real)) * 0.5
@@ -1570,9 +1577,9 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
                     Res['causality'] = coqui_dmft.causality_trail(causality)
             else:
                 # Convert CoQuí outputs to TRIQS containers
-                _check_h0_offdiag(Input['h0'], Res['gf_struct'], solver_params, f"impurity {imp_index}")
+                _check_h0_offdiag(h0_solver, Res['gf_struct'], solver_params, f"impurity {imp_index}")
                 h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
-                    Input['h0'], delta_iw_solver, Vloc_solver, u_weiss_iw_solver,
+                    h0_solver, delta_iw_solver, Vloc_solver, u_weiss_iw_solver,
                     dmft_state.iaft, gf_struct = Res['gf_struct'],
                     triqs_iw_mesh = {"fermion": Res['iw_mesh_f'], "boson": Res['iw_mesh_b']},
                     density_hamiltonian = True, real_hamiltonian = True,
@@ -1601,6 +1608,7 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_chkpt_h
                                                               imp_index),
                                        mu_start=_mu_imp_start(Res), **solver_params)
                 )
+                _add_static_level_shift(Res, level_shift)
                 # convert from triqs Gf to numpy arrays and ir mesh
                 Res.update(coqui_dmft.imp_results_to_raw_data(
                     Res['G_iw'], Res['Sigma_iw'], Res['W_iw'], Res['Pi_iw'], dmft_state.iaft)
@@ -1787,7 +1795,7 @@ def _atomic_seed_pass(mf, h_int, proj_info, dmft_state, solver_chkpt_h5, coqui_c
 
 
 def _atomic_seed_results(coqui_mpi, dmft_state, Input, Res, solver_params, Vloc_solver, u_weiss_iw_solver, Gqp_loc,
-                         imp_index):
+                         imp_index, h0=None):
     """
     The Hubbard-I seed of one impurity in the solver-result layout (coqui.dmft.atomic_seed): h_loc = h0 of this
     iteration's Weiss field (block-projected), U(0) = Vloc_solver + u_weiss_iw_solver(i nu = 0) (what the solver
@@ -1806,7 +1814,7 @@ def _atomic_seed_results(coqui_mpi, dmft_state, Input, Res, solver_params, Vloc_
         density, src = float(np.einsum('saa->', dm_ref).real), "G_qp,loc"
     else:
         density, src = float(Input['density']), "G_loc"
-    h0 = np.asarray(Input['h0'])
+    h0 = np.asarray(Input['h0'] if h0 is None else h0)    # the solver's h0 (static U: incl. the level shift)
     h0 = coqui_dmft.blk_arr_to_arr(coqui_dmft.arr_to_blk_arr(h0, gf_struct), gf_struct)
     u0 = np.asarray(u_weiss_iw_solver)[0]
     seed = AtomicSeed(h0, np.asarray(Vloc_solver) + u0, gf_struct, iaft.beta, filling=opts.get('filling'),
@@ -2149,6 +2157,9 @@ def _edmft_loop_fixed_gloc_and_wloc(
                     static_u_source=solver_params.get('static_u_source', 'u0'),
                     name=f"impurity {imp_index}"
                 )
+            # static U(0): the solver's levels carry the polaron shift D0_aa(0)/2, added back to Sigma_infty below
+            h0_solver, level_shift = _static_level_shift(Input['h0'], Input['u_weiss_iw'], solver_params,
+                                                         f"impurity {imp_index}")
 
             Ub, Ubp, Jb_spin, Jb_pair = coqui_dmft.hubbard_kanamori_coulomb(Input['Vloc'])
             U, Up, J_spin, J_pair = coqui_dmft.hubbard_kanamori_coulomb(Input['Vloc']+Input['u_weiss_iw'][0])
@@ -2182,9 +2193,9 @@ def _edmft_loop_fixed_gloc_and_wloc(
             dmft_state.save_impurity_inputs(solver_chkpt_h5, imp_index)
 
             # Convert CoQuí outputs to TRIQS containers
-            _check_h0_offdiag(Input['h0'], Res['gf_struct'], solver_params, f"impurity {imp_index}")
+            _check_h0_offdiag(h0_solver, Res['gf_struct'], solver_params, f"impurity {imp_index}")
             h0, delta_iw, h_int, u_weiss_iw = coqui_dmft.to_triqs_containers(
-                Input['h0'], delta_iw_solver, Vloc_solver, u_weiss_iw_solver,
+                h0_solver, delta_iw_solver, Vloc_solver, u_weiss_iw_solver,
                 dmft_state.iaft, gf_struct = Res['gf_struct'],
                 triqs_iw_mesh = {"fermion": Res['iw_mesh_f'], "boson": Res['iw_mesh_b']},
                 density_hamiltonian = True, real_hamiltonian = True,
@@ -2213,6 +2224,7 @@ def _edmft_loop_fixed_gloc_and_wloc(
                                                           imp_index),
                                    **solver_params)
             )
+            _add_static_level_shift(Res, level_shift)
             # convert from triqs Gf to numpy arrays and ir mesh
             Res.update(coqui_dmft.imp_results_to_raw_data(
                 Res['G_iw'], Res['Sigma_iw'], Res['W_iw'], Res['Pi_iw'], dmft_state.iaft)
@@ -2410,6 +2422,39 @@ def _impurity_solver_name(solver_params):
     return str(solver_params.get('solver', 'ctseg')).lower()
 
 
+def _static_level_shift(h0, u_weiss_iw, solver_params, name=""):
+    """
+    retardation = "static_u_zb" with static_u_source = "u0": the solver's h0 gets the polaron level shift
+    D0_aa(0)/2 of the dropped retarded part (coqui.dmft.retardation.static_level_shift), the one-body half of
+    U(i nu) -> U(0) that a retarded solver (CT-SEG, ebimp with bosons) applies itself. Off with
+    ``static_level_shift = false`` (impurity block), and in "dynamic" mode or with static_u_source = "u_inf"
+    (nothing integrated out). Returns (h0 for the solver, shift (norb,) or None).
+    """
+    if (solver_params.get('retardation', 'dynamic') != 'static_u_zb'
+            or solver_params.get('static_u_source', 'u0') != 'u0'
+            or not solver_params.get('static_level_shift', True)):
+        return h0, None
+    shift = coqui_dmft.static_level_shift(u_weiss_iw)
+    h0 = np.array(h0, dtype=np.result_type(np.asarray(h0).dtype, np.float64))
+    for s in range(h0.shape[0]):
+        h0[s] += np.diag(shift)
+    coqui.app_log(1, f"Static U(0) level shift D0_aa(0)/2 for {name} (eV): {np.round(shift * Hartree_eV, 4)}; "
+                     f"orbital spread {np.ptp(shift) * Hartree_eV:.4f} eV (added to h0 for the solver and to "
+                     f"Sigma_infty of its result)\n")
+    return h0, shift
+
+
+def _add_static_level_shift(Res, shift):
+    """Sigma_infty of a solver that ran on h0 + shift -> Sigma_infty relative to the lattice h0 (no-op if None)."""
+    if shift is None or Res.get('Sigma_infty') is None:
+        return
+    gs = Res['gf_struct']
+    s_inf = np.array(coqui_dmft.blk_arr_to_arr(Res['Sigma_infty'], gs), dtype=complex)
+    for s in range(s_inf.shape[0]):
+        s_inf[s] += np.diag(shift)
+    Res['Sigma_infty'] = coqui_dmft.arr_to_blk_arr(s_inf, gs)
+
+
 def _c3l_inputs(solver_params, Vloc_solver, u_weiss_iw_solver, dm, imp_index):
     """What C3L needs beyond the TRIQS containers (None for CT-SEG): the 4-index static interaction handed to the
     solver (product basis), the local density matrix of the lattice G (HF start) and a name for its files."""
@@ -2445,6 +2490,7 @@ def _solver_inner_loop(coqui_mpi, h0, delta_iw, u_weiss_iw, h_int,
     # Consumed by apply_impurity_retardation_mode before the solver call.
     solver_params.pop("retardation", None)
     solver_params.pop("static_u_source", None)
+    solver_params.pop("static_level_shift", None)
     mu_params = solver_params.pop('chemical_potential', None)
 
     if solver_name == 'c3l':

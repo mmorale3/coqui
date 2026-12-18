@@ -248,6 +248,39 @@ def casula_werner_zb(U_w, nu_mesh, *, tail=True, clamp=True, name=""):
         U_w, nu_mesh, tail=tail, clamp=clamp, name=name)))
 
 
+def static_level_shift(u_weiss_iw):
+    r"""
+    Polaron level shift that goes with replacing ``U(iν)`` by the static ``U(0)``.
+
+    Integrating out the density bosons of the retarded action
+    :math:`\frac12\sum_{ab}\int D_{ab}(\tau-\tau')\, n_a(\tau) n_b(\tau')` (``D = u_weiss_iw``,
+    the retarded part, ``D(iν → ∞) → 0``) in the static limit gives
+    :math:`\frac12\sum_{ab} D_{ab}(0)\, n_a n_b`. Its spin-diagonal ``a = b`` terms are one-body,
+    because :math:`n_{a\sigma}^2 = n_{a\sigma}`, and shift each spin-orbital level by
+
+    .. math:: \varepsilon_a \to \varepsilon_a + \tfrac12 D_{aa}(i\nu = 0),
+
+    which comes on top of the interaction change ``U → U(0)``. A solver with the retarded
+    interaction applies both pieces itself: TRIQS CT-SEG does ``U -= 2 K'(0)`` and
+    ``mu += K'_aa(0)`` (work_data.cpp), and ebimp's explicit bosons produce both. A static
+    solver needs both by hand. The shift is about ``-5.7 eV`` for SrMnO3 / VO2 with a
+    ``0.3 eV`` orbital spread. An impurity mu search absorbs only the orbital-uniform part.
+
+    Parameters
+    ----------
+    u_weiss_iw : ndarray
+        Retarded part of the interaction on the non-negative bosonic mesh; index 0 is ``iν = 0``.
+        Any shape accepted by :func:`to_density_density`.
+
+    Returns
+    -------
+    ndarray, shape (norb,), real
+        :math:`\tfrac12 D_{aa}(0)`, the same for both spins.
+    """
+    D0 = to_density_density(u_weiss_iw)[0]
+    return 0.5 * np.real(np.diag(D0))
+
+
 def apply_impurity_retardation_mode(delta_iw, u_weiss_iw, Vloc, nu_mesh,
                                     mode="dynamic", *, static_u_source="u0", name=""):
     r"""
@@ -306,6 +339,10 @@ def apply_impurity_retardation_mode(delta_iw, u_weiss_iw, Vloc, nu_mesh,
     The caller must keep using the **unmodified** ``Vloc`` and ``u_weiss_iw``
     for the double-counting terms and for the checkpointed solver inputs; only
     the objects handed to the impurity solver are transformed here.
+
+    With ``static_u_source = "u0"``, dropping the retarded part also needs the level shift
+    :func:`static_level_shift` on the solver's ``h0``. That shift then has to be added back
+    to the solver's ``Sigma_infty``. The driver does both (``scf_driver._static_level_shift``).
     """
     if mode == "dynamic":
         return delta_iw, Vloc, u_weiss_iw, None

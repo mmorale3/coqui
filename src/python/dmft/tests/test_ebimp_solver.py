@@ -212,6 +212,37 @@ def test_coqui_solver_inner_loop_ctseg_path_is_unchanged(monkeypatch, explicit):
     assert calls["ctseg"] == {"n_cycles": 1000, "n_warmup_cycles": 10, "length_cycle": 5, "n_tau": 1001}
 
 
+def test_coqui_static_level_shift_only_for_static_u0():
+    """retardation = "static_u_zb" + static_u_source = "u0": h0 -> h0 + D0_aa(0)/2 for both spins; nothing in
+    "dynamic" mode, with "u_inf", or with static_level_shift = false."""
+    _need_coqui()
+    import coqui.dmft.scf_driver as sd
+    from coqui.dmft.retardation import static_level_shift
+    u = np.zeros((4, 2, 2, 2, 2))
+    u[0, 0, 0, 0, 0], u[0, 1, 1, 1, 1], u[0, 0, 0, 1, 1] = -1.0, -0.6, -0.8     # D0(0): aa diag -1.0 / -0.6
+    u[1:] = 0.5 * u[0]
+    assert np.allclose(static_level_shift(u), [-0.5, -0.3])
+    h0 = np.array([np.diag([0.1, 0.2])] * 2)
+    for params in ({}, {"retardation": "dynamic"}, {"retardation": "static_u_zb", "static_u_source": "u_inf"},
+                   {"retardation": "static_u_zb", "static_level_shift": False}):
+        h, shift = sd._static_level_shift(h0, u, params)
+        assert shift is None and h is h0
+    h, shift = sd._static_level_shift(h0, u, {"retardation": "static_u_zb"})
+    assert np.allclose(shift, [-0.5, -0.3]) and np.allclose(h, np.array([np.diag([-0.4, -0.1])] * 2))
+    assert np.allclose(h0, np.array([np.diag([0.1, 0.2])] * 2))          # input untouched
+    # Sigma_infty of the solver (relative to h0 + shift) -> relative to h0, in any block layout
+    for gs, blocks in (([("up_0", 2), ("down_0", 2)], [np.eye(2), 2 * np.eye(2)]),
+                       ([("up_0", 1), ("up_1", 1), ("down_0", 1), ("down_1", 1)],
+                        [np.array([[1.0]]), np.array([[1.0]]), np.array([[2.0]]), np.array([[2.0]])])):
+        res = {"gf_struct": gs, "Sigma_infty": blocks}
+        sd._add_static_level_shift(res, shift)
+        full = np.asarray(sd.coqui_dmft.blk_arr_to_arr(res["Sigma_infty"], gs))
+        assert np.allclose(full, [np.diag([0.5, 0.7]), np.diag([1.5, 1.7])])
+    res = {"gf_struct": [("up_0", 1)], "Sigma_infty": [np.zeros((1, 1))]}
+    sd._add_static_level_shift(res, None)
+    assert np.all(res["Sigma_infty"][0] == 0)
+
+
 def test_coqui_check_h0_offdiag_does_not_stop_ebimp():
     _need_coqui()
     import coqui.dmft.scf_driver as sd
@@ -403,6 +434,36 @@ def test_ebimp_u0_gives_g0_and_bare_polarizability():
     assert dpi < 1e-10                                 # V = D0 = 0: Pi = -chi (1 - U chi)^-1 = -chi
     i0 = int(np.argmin(np.abs(P["inu"])))
     assert res["Chi_iw"].data[i0, 0, 0].real > 0       # coqui sign: chi >= 0
+
+
+def test_ebimp_static_u0_needs_the_polaron_level_shift():
+    """Antiadiabatic Anderson-Holstein impurity (w0 = 8, D0(0) = -1): ED with the explicit boson against the static
+    U(0) problem of retardation = "static_u_zb" (Z_B Delta), with and without the level shift D0(0)/2 of
+    scf_driver._static_level_shift. Only the shifted static problem reproduces the occupation."""
+    _need_ebimp()
+    import coqui.dmft.scf_driver as sd
+    lam, w0, U, eps = 2.0, 8.0, 1.5, -0.6
+    d00 = -2.0 * lam ** 2 / w0
+    zb = np.exp(-(lam / w0) ** 2)
+    u_pb = np.zeros((3, 1, 1, 1, 1))
+    u_pb[0, 0, 0, 0, 0] = d00
+    h0s, shift = sd._static_level_shift(np.array([[[eps]]] * 2), u_pb, {"retardation": "static_u_zb"})
+    assert abs(shift[0] - d00 / 2) < 1e-14
+    cases = {"dynamic": _problem(eps_d=eps, U=U, lam=lam, w0=w0),
+             "static, shift": _problem(eps_d=float(h0s[0, 0, 0].real), U=U + d00, bath=(BATH_EPS, BATH_V * zb ** 0.5)),
+             "static, no shift": _problem(eps_d=eps, U=U + d00, bath=(BATH_EPS, BATH_V * zb ** 0.5))}
+    n = {}
+    for key, P in cases.items():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = sd._solver_inner_loop(None, P["h0"], P["delta"], P["u_weiss"], P["h_int"], 1.0, solver="ebimp",
+                                        ebimp={"n_bath": 3, "n_poles": 1, "backend": "numpy", "solver": "ed",
+                                               "nb_max": 12, "compute_chi": False})
+        n[key] = res["density"]
+    print(f"\n[static level shift] n dynamic {n['dynamic']:.5f}, static+shift {n['static, shift']:.5f}, "
+          f"static no shift {n['static, no shift']:.5f}")
+    assert abs(n["static, shift"] - n["dynamic"]) < 0.03
+    assert abs(n["static, no shift"] - n["dynamic"]) > 0.15
 
 
 @pytest.fixture(scope="module")
