@@ -47,6 +47,13 @@ misspelled key silently). CoQui-side keys, not forwarded:
     G -> (G_up + G_dn)/2 per spin-partner block pair, Sigma = <G0_fit^-1> - <G>^-1 with G0_fit^-1 = Sigma + G^-1
     of each spin (the adapter's own Dyson relation with the fitted bath), Sigma_infty and occupations averaged.
     Chi/Pi/W are spin sums already. The moment max|n_up - n_dn| is reported in the diagnostics.
+  - ``real_symmetrize`` (bool, default true): the driver's orbitals are real and its h0 is real (``force_real``), so
+    the exact G_ab(iw), Sigma_ab(iw), Sigma_infty and Chi/Pi/W_ab(inu) are symmetric in (a, b). The CC (EOM, Lambda)
+    response functions are not (the CC energy functional is not Hermitian): VO2 M2, 2026-12-18, max|G_ab - G_ba|
+    = 2.2 of max|G| = 55 at the lowest frequencies, 1.7 % in Sigma, which the lattice turned into a non-Hermitian h0
+    one cycle later. Applied before ``spin_average``: G -> (G + G^T)/2, Sigma = Sym[G0_fit^-1] - Sym[G]^-1 -
+    Sym[Sigma_infty] (as for spin_average), Chi/Pi/W -> symmetric part. The largest removed asymmetries of G and
+    Sigma are reported in the diagnostics (``real_symmetrize_asym``).
 
 Other keys of the impurity block (CT-SEG options, ``degenerate_blk``, ...) are ignored with a log line.
 
@@ -79,9 +86,10 @@ ADAPTER_KEYS = frozenset((
     "mf_mode", "nb_max", "tol", "maxiter", "lang_firsov", "lf_alpha2_min", "scan_ansatz", "scan_margin",
     "cc_first_maxiter", "chi_tol", "on_green",
 ))
-COQUI_KEYS = frozenset(("backend", "workdir", "spin_average"))
+COQUI_KEYS = frozenset(("backend", "workdir", "spin_average", "real_symmetrize"))
 _BACKENDS = ("torch", "fused", "numpy")
 _SOLVE_COUNT = [0]
+_NO_SECTOR = "no electron-number sector converged"   # ebimp.edmft.impurity
 
 
 def _log(msg):
@@ -242,6 +250,30 @@ def spin_average(payload, gf_struct):
     return moment
 
 
+def _sym(x):
+    """Symmetric part in the last two (orbital) indices."""
+    return 0.5 * (x + np.swapaxes(x, -1, -2))
+
+
+def real_symmetrize(payload, gf_struct):
+    """In place: (a, b)-symmetric part of the numpy payload (``real_symmetrize`` in the module docstring).
+    Returns {"G": max|G_ab - G_ba|, "Sigma": max|Sigma_ab - Sigma_ba|} before symmetrization."""
+    asym = {"G": 0.0, "Sigma": 0.0}
+    for i, (name, _) in enumerate(gf_struct):
+        G, S, sinf = payload["G"][name], payload["Sigma"][name], np.asarray(payload["Sigma_infty"][i])
+        asym["G"] = max(asym["G"], float(np.abs(G - np.swapaxes(G, -1, -2)).max()))
+        asym["Sigma"] = max(asym["Sigma"], float(np.abs(S - np.swapaxes(S, -1, -2)).max()))
+        g0inv = S + sinf[None] + np.linalg.inv(G)
+        g_sym, sinf_sym = _sym(G), _sym(sinf)
+        payload["G"][name] = g_sym
+        payload["Sigma"][name] = _sym(g0inv) - np.linalg.inv(g_sym) - sinf_sym[None]
+        payload["Sigma_infty"][i] = sinf_sym
+    for key in ("Chi_iw", "Pi_iw", "W_iw"):
+        if key in payload:
+            payload[key] = _sym(payload[key])
+    return asym
+
+
 def solve_ebimp_imp(delta_iw, h0, u_weiss_iw, h_int, **solver_params):
     """
     Solve one impurity problem with ebimp (CC, T = 0).
@@ -268,6 +300,8 @@ def solve_ebimp_imp(delta_iw, h0, u_weiss_iw, h_int, **solver_params):
         seconds = time.time() - t0
         payload = _arrays(res, gf_struct)
         diag = _diagnostics(res.get("ebimp", {}), seconds)
+        if cparams.get("real_symmetrize", True):
+            diag["real_symmetrize_asym"] = real_symmetrize(payload, gf_struct)
         if cparams.get("spin_average"):
             diag["spin_average_moment"] = spin_average(payload, gf_struct)
         payload["diagnostics"] = json.dumps(diag)
@@ -282,7 +316,9 @@ def solve_ebimp_imp(delta_iw, h0, u_weiss_iw, h_int, **solver_params):
     _log(f"ebimp: N = {diag.get('nelec')}, E = {diag.get('energy')}, bath fit error {diag.get('fermion_fit_error')}, "
          f"boson fit error {diag.get('boson_fit_error')}, modes {diag.get('model', {}).get('n_modes')}, "
          f"bath spin-orbitals {diag.get('model', {}).get('n_bath_spin_orbitals')}, {diag.get('seconds', 0.0):.1f} s"
-         + (f", spin-averaged (moment {diag['spin_average_moment']:.4f})" if "spin_average_moment" in diag else ""))
+         + (f", spin-averaged (moment {diag['spin_average_moment']:.4f})" if "spin_average_moment" in diag else "")
+         + (f", (a,b)-symmetrized (max asym G {diag['real_symmetrize_asym']['G']:.2e}, Sigma "
+            f"{diag['real_symmetrize_asym']['Sigma']:.2e})" if "real_symmetrize_asym" in diag else ""))
     return _pack(payload, delta_iw, u_weiss_iw, gf_struct)
 
 
@@ -338,21 +374,48 @@ def compute_mu_impurity_t0(nelec_target, compute_nelec_fcn, tolerance=0.1, mu0=0
     mu_imp with |n(mu_imp) - target| < tolerance: bracket from mu0 in steps of ``step``, then bisect. Unlike
     ``coqui.dmft.compute_mu_impurity`` it also stops when the bracket is narrower than ``mu_tol`` (n(mu) of a T = 0
     solver jumps where the ground-state sector changes) and returns the bracket end closest to the target, and it
-    stops after ``max_evals`` density evaluations. Returns (mu_imp, n(mu_imp)).
+    stops after ``max_evals`` density evaluations. A density evaluation that finds no converged CC sector is redone
+    at mu +- mu_tol, +- 2 mu_tol (the first that converges stands in for mu). Returns (mu_imp, n(mu_imp)).
     """
     evals = [0]
+    moved = {}                   # mu -> the nearby mu actually solved (see below)
 
-    def n_of(mu):
+    def solve_at(mu):
         evals[0] += 1
         if evals[0] > max_evals:
             raise RuntimeError(f"ebimp impurity mu search: more than {max_evals} density evaluations")
-        n = compute_nelec_fcn(mu=mu)
-        _log(f"  ebimp mu search: mu_imp = {mu:.6f} Ha, n = {n:.6f} (target {nelec_target:.6f})")
+        return compute_nelec_fcn(mu=mu)
+
+    def n_of(mu):
+        # CC finds no converged sector at isolated mu (a degenerate reference where an impurity level crosses a bath
+        # level; VO2 M2 dc start, 2026-12-18): solve at mu +- mu_tol, 2 mu_tol instead (n(mu) is piecewise constant)
+        try:
+            n = solve_at(mu)
+        except RuntimeError as exc:
+            if _NO_SECTOR not in str(exc):
+                raise
+            for k in (1, -1, 2, -2):
+                mu_k = mu + k * mu_tol
+                _log(f"  ebimp mu search: no converged sector at mu_imp = {mu:.6f} Ha; retrying at {mu_k:.6f}")
+                try:
+                    n = solve_at(mu_k)
+                except RuntimeError as exc_k:
+                    if _NO_SECTOR not in str(exc_k):
+                        raise
+                    continue
+                moved[mu] = mu_k
+                break
+            else:
+                raise
+        _log(f"  ebimp mu search: mu_imp = {moved.get(mu, mu):.6f} Ha, n = {n:.6f} (target {nelec_target:.6f})")
         return n
+
+    def done(mu, n):
+        return moved.get(mu, mu), n
 
     n0 = n_of(mu0)
     if abs(n0 - nelec_target) < tolerance:
-        return mu0, n0
+        return done(mu0, n0)
     if n0 > nelec_target:
         mu2, n2 = mu0, n0
         mu1 = mu0 - step
@@ -369,18 +432,18 @@ def compute_mu_impurity_t0(nelec_target, compute_nelec_fcn, tolerance=0.1, mu0=0
             n2 = n_of(mu2)
     for mu, n in ((mu1, n1), (mu2, n2)):
         if abs(n - nelec_target) < tolerance:
-            return mu, n
+            return done(mu, n)
     while mu2 - mu1 >= mu_tol:
         mid = 0.5 * (mu1 + mu2)
         n = n_of(mid)
         if abs(n - nelec_target) < tolerance:
-            return mid, n
+            return done(mid, n)
         if n >= nelec_target:
             mu2, n2 = mid, n
         else:
             mu1, n1 = mid, n
     mu, n = (mu1, n1) if abs(n1 - nelec_target) <= abs(n2 - nelec_target) else (mu2, n2)
     _log(f"  ebimp mu search: the density jumps from {n1:.6f} to {n2:.6f} within {mu2 - mu1:.2e} Ha of "
-         f"mu_imp = {mu:.6f} (T = 0 sector change); target {nelec_target:.6f} not reachable within {tolerance}, "
-         f"keeping n = {n:.6f}")
-    return mu, n
+         f"mu_imp = {moved.get(mu, mu):.6f} (T = 0 sector change); target {nelec_target:.6f} not reachable within "
+         f"{tolerance}, keeping n = {n:.6f}")
+    return done(mu, n)

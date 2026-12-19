@@ -253,6 +253,15 @@ def extract_h0_and_delta(g_weiss_wsab, iaft, high_freq_multiplier=10, make_hermi
 
     # 2) Fitting the zeroth moment as the non-interacting Hamiltonian
     t_sIab_estimate = estimate_zero_moment(weiss_tmp, iwn_interp)
+    if make_hermitian:
+        # h0 is Hermitian; a non-Hermitian G0 (e.g. from a CC impurity self-energy one cycle earlier, VO2 M2
+        # 2026-12-18: 4e-4 Ha) leaks into the extrapolated constant. Its anti-Hermitian part cancels in the
+        # hermitized Delta below either way.
+        t_herm = 0.5 * (t_sIab_estimate + t_sIab_estimate.conj().transpose(0, 2, 1))
+        t_anti = np.max(np.abs(t_sIab_estimate - t_herm))
+        if t_anti > 1e-8:
+            app_log(1, f"extract_h0_and_delta: dropped the anti-Hermitian part of h0, max {t_anti:.3e}")
+        t_sIab_estimate = t_herm
 
     # 3) Construct Δ(iω) = iω·I - t_sIab - [G0(iω)]^{-1} on the original mesh
     iwn_mesh_imp = iaft.wn_mesh('f') * np.pi / iaft.beta

@@ -269,6 +269,52 @@ def test_coqui_mu_search_t0_continuous_and_step():
         compute_mu_impurity_t0(1.2, step, tolerance=0.05, mu_tol=1e-12, max_evals=10)
 
 
+def test_coqui_mu_search_t0_retries_next_to_a_failed_sector():
+    """A density evaluation without a converged CC sector is redone at mu +- mu_tol; that mu is returned."""
+    _need_coqui()
+    from coqui.dmft.ebimp_solver import compute_mu_impurity_t0, _NO_SECTOR
+    calls = []
+
+    def nelec(mu):
+        calls.append(mu)
+        if abs(mu - 0.2) < 1e-12 or abs(mu - 0.21) < 1e-12:
+            raise RuntimeError(f"ebimp impurity solver: RuntimeError: {_NO_SECTOR} around N = 4")
+        return 1.0 + mu
+
+    mu, n = compute_mu_impurity_t0(1.19, nelec, tolerance=1e-3, mu0=0.0, step=0.2, mu_tol=0.01)
+    assert calls[:4] == pytest.approx([0.0, 0.2, 0.21, 0.19])       # 0.2 fails, +mu_tol fails, -mu_tol converges
+    assert abs(mu - 0.19) < 1e-12 and abs(n - 1.19) < 1e-12        # the solved mu, not the nominal 0.2
+    with pytest.raises(RuntimeError, match="sector converged"):
+        compute_mu_impurity_t0(1.5, lambda mu: (_ for _ in ()).throw(RuntimeError(_NO_SECTOR)), mu_tol=0.01)
+    with pytest.raises(RuntimeError, match="other"):                 # other failures are not retried
+        compute_mu_impurity_t0(1.5, lambda mu: (_ for _ in ()).throw(RuntimeError("other")), mu_tol=0.01)
+
+
+def test_coqui_real_symmetrize_keeps_dyson_with_the_fitted_bath():
+    """real_symmetrize: G, Sigma_infty, Chi -> (a, b)-symmetric part; Sigma = Sym[G0_fit^-1] - Sym[G]^-1 - Sigma_inf."""
+    _need_coqui()
+    from coqui.dmft.ebimp_solver import real_symmetrize
+    rng = np.random.default_rng(7)
+    iw = 1j * (2 * np.arange(-6, 6) + 1) * np.pi / 10.0
+    h = np.array([[0.1, 0.03], [0.03, -0.2]])
+    g0inv = iw[:, None, None] * np.eye(2) - h                      # symmetric fitted G0^-1
+    sinf = np.array([[0.5, 0.02], [0.01, 0.4]])                   # slightly non-symmetric, as from CC
+    dyn = 0.05 / (iw[:, None, None] - 0.3) * (np.eye(2) + np.array([[0, 0.3], [0.1, 0]]))
+    G = np.linalg.inv(g0inv - sinf - dyn)
+    chi = rng.normal(size=(5, 2, 2))
+    payload = {"G": {"up_0": G.copy()}, "Sigma": {"up_0": dyn.copy()}, "Sigma_infty": [sinf.copy()],
+               "Chi_iw": chi.copy()}
+    asym = real_symmetrize(payload, [("up_0", 2)])
+    T = lambda x: np.swapaxes(x, -1, -2)
+    assert asym["G"] == pytest.approx(np.abs(G - T(G)).max())
+    assert asym["Sigma"] == pytest.approx(0.05 * 0.2 * np.abs(1.0 / (iw - 0.3)).max())
+    Gs, Ss, Is = payload["G"]["up_0"], payload["Sigma"]["up_0"], payload["Sigma_infty"][0]
+    assert np.abs(Gs - 0.5 * (G + T(G))).max() < 1e-14 and np.abs(Is - 0.5 * (sinf + sinf.T)).max() < 1e-15
+    assert np.abs(Ss - T(Ss)).max() < 1e-12
+    assert np.abs(np.linalg.inv(g0inv - Is - Ss) - Gs).max() < 1e-12
+    assert np.abs(payload["Chi_iw"] - 0.5 * (chi + T(chi))).max() < 1e-15
+
+
 def test_coqui_solver_inner_loop_ebimp_mu_search_shifts_h0(monkeypatch):
     """chemical_potential with ebimp: densities from compute_nelec_from_ebimp (mocked, n = 2 (0.4 + mu)), the final
     solve sees h0 - mu_imp."""
