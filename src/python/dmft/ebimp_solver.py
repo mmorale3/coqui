@@ -375,7 +375,10 @@ def compute_mu_impurity_t0(nelec_target, compute_nelec_fcn, tolerance=0.1, mu0=0
     ``coqui.dmft.compute_mu_impurity`` it also stops when the bracket is narrower than ``mu_tol`` (n(mu) of a T = 0
     solver jumps where the ground-state sector changes) and returns the bracket end closest to the target, and it
     stops after ``max_evals`` density evaluations. A density evaluation that finds no converged CC sector is redone
-    at mu +- mu_tol, +- 2 mu_tol (the first that converges stands in for mu). Returns (mu_imp, n(mu_imp)).
+    at mu +- mu_tol, +- 2 mu_tol (the first that converges stands in for mu); if none converges, the bracketing step
+    is halved (down to 4 mu_tol), and when no step converges, or a bisection midpoint does not, the solved point
+    closest to the target is returned. Any point within ``tolerance`` is accepted as soon as it is found, also while
+    bracketing. Returns (mu_imp, n(mu_imp)).
     """
     evals = [0]
     moved = {}                   # mu -> the nearby mu actually solved (see below)
@@ -413,26 +416,72 @@ def compute_mu_impurity_t0(nelec_target, compute_nelec_fcn, tolerance=0.1, mu0=0
     def done(mu, n):
         return moved.get(mu, mu), n
 
-    n0 = n_of(mu0)
-    if abs(n0 - nelec_target) < tolerance:
+    failed = set()               # mu already found without a converged sector (not solved again)
+
+    def try_n(mu):
+        # None when no CC sector converges at mu or next to it (the caller then narrows its step or stops)
+        if round(mu / mu_tol) in failed:
+            return None
+        try:
+            return n_of(mu)
+        except RuntimeError as exc:
+            if _NO_SECTOR not in str(exc):
+                raise
+            failed.add(round(mu / mu_tol))
+            return None
+
+    def ok(n):
+        return abs(n - nelec_target) < tolerance
+
+    solved = []                  # (mu, n) of every density evaluation that converged
+
+    def keep(mu, n):
+        solved.append((mu, n))
+        return n
+
+    def closest(why):
+        mu, n = min(solved, key=lambda t: abs(t[1] - nelec_target))
+        _log(f"  ebimp mu search: {why}; target {nelec_target:.6f} not reachable within {tolerance}, keeping "
+             f"mu_imp = {moved.get(mu, mu):.6f}, n = {n:.6f}")
+        return done(mu, n)
+
+    n0 = keep(mu0, n_of(mu0))    # nothing to fall back on yet: a failure here propagates
+    if ok(n0):
         return done(mu0, n0)
-    if n0 > nelec_target:
-        mu2, n2 = mu0, n0
-        mu1 = mu0 - step
-        n1 = n_of(mu1)
-        while n1 > nelec_target:
-            mu1 -= step
-            n1 = n_of(mu1)
-    else:
-        mu1, n1 = mu0, n0
-        mu2 = mu0 + step
-        n2 = n_of(mu2)
-        while n2 < nelec_target:
-            mu2 += step
-            n2 = n_of(mu2)
-    for mu, n in ((mu1, n1), (mu2, n2)):
-        if abs(n - nelec_target) < tolerance:
-            return done(mu, n)
+    # bracket: step away from mu0 towards the target; accept any point within tolerance on the way; where no sector
+    # converges (VO2 M2 cycle 8, 2026-12-19: a whole mu window), halve the step down to 4 mu_tol
+    up = n0 < nelec_target
+    s = step if up else -step
+    mu_a, n_a = mu0, n0
+    while True:
+        mu_b = mu_a + s
+        n_b = try_n(mu_b)
+        if n_b is None:
+            if abs(s) <= 4 * mu_tol:
+                return closest(f"no converged sector beyond mu_imp = {moved.get(mu_a, mu_a):.6f} Ha")
+            s *= 0.5
+            continue
+        keep(mu_b, n_b)
+        if ok(n_b):
+            return done(mu_b, n_b)
+        if (n_b > nelec_target) == up:
+            break
+        mu_a, n_a = mu_b, n_b
+    (mu1, n1), (mu2, n2) = sorted(((mu_a, n_a), (mu_b, n_b)))
+    while mu2 - mu1 >= mu_tol:
+        mid = 0.5 * (mu1 + mu2)
+        n = try_n(mid)
+        if n is None:
+            return closest(f"no converged sector between mu_imp = {moved.get(mu1, mu1):.6f} and "
+                           f"{moved.get(mu2, mu2):.6f} Ha")
+        keep(mid, n)
+        if ok(n):
+            return done(mid, n)
+        if n >= nelec_target:
+            mu2, n2 = mid, n
+        else:
+            mu1, n1 = mid, n
+    return closest(f"the density jumps from {n1:.6f} to {n2:.6f} within {mu2 - mu1:.2e} Ha (T = 0 sector change)")
     while mu2 - mu1 >= mu_tol:
         mid = 0.5 * (mu1 + mu2)
         n = n_of(mid)

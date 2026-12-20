@@ -290,6 +290,42 @@ def test_coqui_mu_search_t0_retries_next_to_a_failed_sector():
         compute_mu_impurity_t0(1.5, lambda mu: (_ for _ in ()).throw(RuntimeError("other")), mu_tol=0.01)
 
 
+
+def test_coqui_mu_search_t0_accepts_a_point_within_tolerance_while_bracketing():
+    """VO2 M2 cycle 8: n = 1.528 for target 1.5306 (tolerance 0.05) on the way up must end the search there."""
+    _need_coqui()
+    from coqui.dmft.ebimp_solver import compute_mu_impurity_t0, _NO_SECTOR
+    table = {0: 1.07275, 1: 1.317231, 2: 1.528176}
+
+    def nelec(mu):
+        k = round((mu + 0.008372) / 0.02)
+        if k not in table:
+            raise RuntimeError(f"ebimp impurity solver: RuntimeError: {_NO_SECTOR} around N = 20")
+        return table[k]
+
+    mu, n = compute_mu_impurity_t0(1.530649, nelec, tolerance=0.05, mu0=-0.008372, step=0.02, mu_tol=1e-3)
+    assert abs(mu - 0.031628) < 1e-9 and n == table[2]
+
+
+def test_coqui_mu_search_t0_narrows_the_step_around_a_window_without_sectors():
+    """No sector converges for 0.15 < mu < 0.45: the step is halved, then the closest solved point is returned."""
+    _need_coqui()
+    from coqui.dmft.ebimp_solver import compute_mu_impurity_t0, _NO_SECTOR
+    calls = []
+
+    def nelec(mu):
+        calls.append(mu)
+        if 0.15 < mu < 0.45:
+            raise RuntimeError(f"ebimp impurity solver: RuntimeError: {_NO_SECTOR} around N = 4")
+        return 1.0 + mu
+
+    mu, n = compute_mu_impurity_t0(1.3, nelec, tolerance=1e-3, mu0=0.0, step=0.2, mu_tol=0.01)
+    assert 0.1 <= mu <= 0.15 and abs(n - (1.0 + mu)) < 1e-12      # the solved point closest to the target
+    assert len(calls) == len(set(calls)) and len(calls) < 40           # a failed mu is not solved twice
+    # a midpoint without a sector during bisection: closest end of the bracket
+    mu, n = compute_mu_impurity_t0(1.3, nelec, tolerance=1e-3, mu0=0.0, step=0.5, mu_tol=0.01)
+    assert mu == 0.5 and n == 1.5
+
 def test_coqui_real_symmetrize_keeps_dyson_with_the_fitted_bath():
     """real_symmetrize: G, Sigma_infty, Chi -> (a, b)-symmetric part; Sigma = Sym[G0_fit^-1] - Sym[G]^-1 - Sigma_inf."""
     _need_coqui()
